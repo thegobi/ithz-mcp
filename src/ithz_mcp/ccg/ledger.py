@@ -7,6 +7,9 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+
+from ..boundaries import checked_path
+from ..history import loads
 from typing import Any, Iterator
 
 from ..canonical_json import dump_pretty, dumps
@@ -22,7 +25,8 @@ def utc_now() -> str:
 
 
 def ccg_root(project: Path) -> Path:
-    return project.resolve() / ".ithz-ccg"
+    root = project.resolve()
+    return checked_path(root / ".ithz-ccg", root)
 
 
 def new_case_id() -> str:
@@ -31,6 +35,7 @@ def new_case_id() -> str:
 
 
 def _atomic_json(path: Path, value: Any) -> None:
+    checked_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     tmp.write_text(dump_pretty(value), encoding="utf-8")
@@ -39,6 +44,7 @@ def _atomic_json(path: Path, value: Any) -> None:
 
 @contextmanager
 def _exclusive_lock(path: Path, timeout_seconds: float = 8.0) -> Iterator[None]:
+    checked_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + timeout_seconds
     descriptor: int | None = None
@@ -91,7 +97,7 @@ class EvidenceLedger:
     def case_dir(self, case_id: str) -> Path:
         if not case_id.startswith("ccg_") or any(char not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for char in case_id):
             raise ValueError("invalid_case_id")
-        return self.root / "cases" / case_id
+        return checked_path(self.root / "cases" / case_id, self.project)
 
     def create_case(
         self,
@@ -135,7 +141,7 @@ class EvidenceLedger:
                 "decision_material_hash": evidence.get("decision_material_hash", ""),
             },
         )
-        with (self.root / "index.jsonl").open("a", encoding="utf-8", newline="\n") as handle:
+        with checked_path(self.root / "index.jsonl", self.project).open("a", encoding="utf-8", newline="\n") as handle:
             handle.write(
                 dumps(
                     {
@@ -168,12 +174,12 @@ class EvidenceLedger:
                 "previous_hash": previous,
             }
             event["event_hash"] = stable_json_hash(event)
-            with path.open("a", encoding="utf-8", newline="\n") as handle:
+            with checked_path(path, self.project).open("a", encoding="utf-8", newline="\n") as handle:
                 handle.write(dumps(event) + "\n")
         return event
 
     def events(self, case_id: str) -> list[dict[str, Any]]:
-        path = self.case_dir(case_id) / "events.jsonl"
+        path = checked_path(self.case_dir(case_id) / "events.jsonl", self.project)
         if not path.exists():
             return []
         rows: list[dict[str, Any]] = []
@@ -181,7 +187,7 @@ class EvidenceLedger:
             if not line.strip():
                 continue
             try:
-                value = json.loads(line)
+                value = loads(line)
             except json.JSONDecodeError as exc:
                 raise ValueError(f"corrupt_ccg_ledger_line:{line_number}:{exc}") from exc
             if not isinstance(value, dict):
@@ -214,7 +220,7 @@ class EvidenceLedger:
         _validate_safe_payload(final)
         directory = self.case_dir(case_id)
         _atomic_json(directory / "final.json", final)
-        manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+        manifest = loads(checked_path(directory / "manifest.json", self.project).read_bytes())
         manifest["status"] = final["final_verdict"]
         manifest["completed_at"] = utc_now()
         manifest["final_hash"] = stable_json_hash(final)
@@ -236,25 +242,26 @@ class EvidenceLedger:
             raise ValueError("unknown_case")
         result: dict[str, Any] = {}
         for name in ("manifest", "evidence", "constitution", "final"):
-            path = directory / f"{name}.json"
+            path = checked_path(directory / f"{name}.json", self.project)
             if path.exists():
-                result[name] = json.loads(path.read_text(encoding="utf-8"))
+                result[name] = loads(checked_path(path, self.project).read_bytes())
         roles: dict[str, Any] = {}
-        for path in sorted((directory / "roles").glob("*.json")) if (directory / "roles").exists() else []:
-            roles[path.stem] = json.loads(path.read_text(encoding="utf-8"))
+        role_folder = checked_path(directory / "roles", self.project)
+        for path in sorted(role_folder.glob("*.json")) if role_folder.exists() else []:
+            roles[path.stem] = loads(checked_path(path, self.project).read_bytes())
         result["roles"] = roles
         if include_events:
             result["events"] = self.events(case_id)
         return result
 
     def list_cases(self, limit: int = 20) -> list[dict[str, Any]]:
-        if not (self.root / "cases").exists():
+        if not checked_path(self.root / "cases", self.project).exists():
             return []
         rows = []
         for directory in sorted((self.root / "cases").iterdir(), key=lambda item: item.name, reverse=True):
-            manifest = directory / "manifest.json"
+            manifest = checked_path(directory / "manifest.json", self.project)
             if manifest.is_file():
-                rows.append(json.loads(manifest.read_text(encoding="utf-8")))
+                rows.append(loads(manifest.read_bytes()))
             if len(rows) >= limit:
                 break
         return rows
@@ -285,7 +292,9 @@ class EvidenceLedger:
                 continue
         return None
 
-    def verify(self, case_id: str) -> dict[str, Any]:
+    def verify(self, case_id: str, *, _seen: tuple[str, ...] = ()) -> dict[str, Any]:
+        if case_id in _seen or len(_seen) >= 32:
+            raise ValueError("case_reference_cycle_or_limit")
         errors: list[str] = []
         previous = "0" * 64
         rows = self.events(case_id)
@@ -302,6 +311,14 @@ class EvidenceLedger:
         case = self.read_case(case_id, include_events=False)
         manifest = case.get("manifest", {})
         evidence = case.get("evidence", {})
+        if not manifest or manifest.get("case_id") != case_id or manifest.get("schema") != LEDGER_SCHEMA:
+            errors.append("missing_or_wrong_case_manifest")
+        if not evidence or not case.get("constitution"):
+            errors.append("case_inputs_missing")
+        if not rows or rows[0].get("event_type") != "case_opened":
+            errors.append("case_open_missing")
+        elif rows[0].get("payload", {}).get("evidence_hash") != evidence.get("evidence_hash"):
+            errors.append("opening_evidence_hash_mismatch")
         if evidence:
             body = {key: value for key, value in evidence.items() if key != "evidence_hash"}
             if evidence.get("evidence_hash") != stable_json_hash(body):
@@ -316,6 +333,12 @@ class EvidenceLedger:
             if manifest.get("decision_material_hash", "") != material_hash:
                 errors.append("manifest_decision_material_hash_mismatch")
         final = case.get("final", {})
+        final_rows = [r for r in rows if r.get("event_type") == "case_finalized"]
+        if final or final_rows or manifest.get("final_hash") or manifest.get("status") != "OPEN":
+            if not final or len(final_rows) != 1 or final_rows[0].get("payload", {}).get("final_hash") != stable_json_hash(final):
+                errors.append("case_finalization_incomplete")
+            if manifest.get("status") != final.get("final_verdict"):
+                errors.append("case_final_verdict_mismatch")
         if final and manifest.get("final_hash") != stable_json_hash(final):
             errors.append("final_hash_mismatch")
         if final.get("reused_decision"):
@@ -326,7 +349,7 @@ class EvidenceLedger:
                 try:
                     source = self.read_case(source_case_id, include_events=False)
                     source_final = source.get("final", {})
-                    source_verification = self.verify(source_case_id)
+                    source_verification = self.verify(source_case_id, _seen=(*_seen, case_id))
                     if not source_verification["valid"]:
                         errors.append("reuse_source_ledger_invalid")
                     if source.get("evidence", {}).get("decision_material_hash") != evidence.get("decision_material_hash"):

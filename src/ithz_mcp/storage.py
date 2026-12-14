@@ -4,38 +4,43 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .boundaries import checked_path
 from .canonical_json import dump_pretty, dumps
 
 
 def state_dir(project: Path) -> Path:
-    return project / ".ithz_mcp"
+    return checked_path(project / ".ithz_mcp")
 
 
 def ensure_state(project: Path) -> Path:
     base = state_dir(project)
     for rel in ("index", "packs", "logs", "events", "commits", "refs", "branches", "tags"):
-        (base / rel).mkdir(parents=True, exist_ok=True)
+        checked_path(base / rel).mkdir(parents=True, exist_ok=True)
     return base
 
 
 def write_json(path: Path, value: Any) -> None:
+    checked_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(dump_pretty(value), encoding="utf-8")
 
 
 def read_json(path: Path, default: Any = None) -> Any:
+    checked_path(path)
     if not path.exists():
         return default
     return json.loads(path.read_text(encoding="utf-8"))
 
 
 def append_jsonl(path: Path, value: Any) -> None:
+    checked_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8", newline="\n") as f:
         f.write(dumps(value) + "\n")
 
 
 def read_jsonl(path: Path) -> list[Any]:
+    checked_path(path)
     if not path.exists():
         return []
     rows = []

@@ -1,5 +1,6 @@
 """Local native v2 packing sessions for the write-enabled MCP profile."""
 import base64
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import os
@@ -9,6 +10,8 @@ import subprocess
 import uuid
 from pathlib import Path
 
+from . import observability
+from .boundaries import _check_state
 from .native_archive_store import _native_subprocess_kwargs, _run_native_bytes, _run_native_stdin, locate_native_ithz
 
 PREFIX = "ithz_stream_"
@@ -98,6 +101,10 @@ def dispatch(method: str, project: Path, params: dict) -> dict:
     folder = parent / session
     if folder.resolve() != folder:
         raise ValueError("stream session cannot be redirected")
+    _check_state(root, folder)
+    info = observability.current()
+    if info is not None:
+        info["stream_session_hash"] = hashlib.sha256(session.encode("ascii")).hexdigest()
     args = [f"--stream-{op}", str(folder)]
     if op == "add":
         result = _add(args, params, folder, exe, root)

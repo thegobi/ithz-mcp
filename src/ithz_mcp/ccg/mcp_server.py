@@ -175,6 +175,7 @@ def _runner(default_project: Path, arguments: dict[str, Any], *, read_only: bool
 
 
 def call_tool(name: str, arguments: dict[str, Any], default_project: Path) -> Any:
+    observability.protect(default_project)
     arguments = rpc.checked_args(tool_schemas(), name, arguments)
     arguments.pop("page_cursor", None)
     with observability.operation(name), generations.scope(), boundaries.project_scope(default_project, arguments, name) as project:
@@ -266,7 +267,10 @@ def _dispatch(name: str, arguments: dict[str, Any], default_project: Path) -> An
             raise RpcError(-32602, "invalid_params", {"missing": "case_id"})
         return ledger.verify(case_id)
     if name == "ccg_list_cases":
-        return ledger.list_cases(min(max(int(arguments.get("limit", 20)), 1), 100))
+        limit = min(max(int(arguments.get("limit", 20)), 1), 100)
+        matches = ledger.list_cases(limit + 1)
+        observability.current()["_search"] = {"has_more": len(matches) > limit}
+        return matches[:limit]
     raise RpcError(-32601, "unknown_tool", {"name": name})
 
 

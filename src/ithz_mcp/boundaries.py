@@ -4,9 +4,10 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import os
+import stat
 from pathlib import Path
 
-from . import protocol
+from . import protocol, observability
 from .publication import regular_file
 from .safety import ignore_reason, validate_archive_path
 
@@ -32,6 +33,56 @@ def admit_zone(path):
         raise protocol.RpcError(-32003, "project_scope_denied")
 
 
+def checked_path(path: Path, root: Path | None = None) -> Path:
+    """Refuse redirects, hard links and special files below an admitted root.
+
+    Called at each state-file access, including on missing destinations. The
+    host must still prevent concurrent replacement of the containing tree.
+    """
+    if root is None:
+        roots = _roots.get()
+        if roots is None:
+            return path
+        root = next((p for p in roots if path.is_relative_to(p)), None)
+    if root is None or not path.is_relative_to(root):
+        raise protocol.RpcError(-32003, "state_scope_denied")
+    current = root
+    for part in path.relative_to(root).parts:
+        if part in {".", ".."} or ":" in part:
+            raise protocol.RpcError(-32003, "state_scope_denied")
+        current /= part
+        try:
+            st = current.lstat()
+        except FileNotFoundError:
+            continue
+        if (getattr(st, "st_file_attributes", 0) & 0x400 or
+                not (stat.S_ISDIR(st.st_mode) or
+                     (current == path and stat.S_ISREG(st.st_mode) and st.st_nlink == 1))):
+            raise protocol.RpcError(-32003, "redirected_state_entry")
+    if path.resolve() != path:
+        raise protocol.RpcError(-32003, "redirected_state_entry")
+    return path
+
+
+def _check_state(root, path):
+    checked_path(path, root)
+    if not path.is_dir():
+        return
+    stack, count = [path], 0
+    while stack:
+        directory = stack.pop()
+        for item in directory.iterdir():
+            count += 1
+            if count > 100000 or len(item.parts) - len(root.parts) > 48:
+                raise protocol.RpcError(-32003, "state_tree_limit")
+            meta = item.lstat()
+            if stat.S_ISDIR(meta.st_mode) and not getattr(meta, "st_file_attributes", 0) & 0x400:
+                stack.append(item)
+            elif (not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1
+                  or getattr(meta, "st_file_attributes", 0) & 0x400):
+                raise protocol.RpcError(-32003, "redirected_state_entry")
+
+
 def _input(project, value):
     """Import individual regular, non-secret files. Never follow a redirected input."""
     candidate = Path(value)
@@ -39,6 +90,7 @@ def _input(project, value):
         candidate = project / candidate
     if not candidate.is_relative_to(project):
         raise protocol.RpcError(-32003, "input_scope_denied")
+    checked_path(candidate, project)
     rel = candidate.relative_to(project).as_posix()
     validate_archive_path(rel)
     if candidate.resolve(strict=True) != candidate or not candidate.is_relative_to(project):
@@ -54,6 +106,7 @@ def _input(project, value):
 def project_scope(default, params, method, *, archive=False):
     default = Path(default).resolve()
     allowed = frozenset((default, *_paths("ITHZ_MCP_PROJECTS")))
+    observability.protect(*allowed, *_paths("ITHZ_WORKFLOW_STORES"))
     inherited = _roots.get()
     token = _roots.set(allowed if inherited is None else allowed & inherited)
     try:
@@ -81,10 +134,11 @@ def project_scope(default, params, method, *, archive=False):
             if root not in set(_paths("ITHZ_WORKFLOW_STORES")):
                 raise protocol.RpcError(-32003, "workflow_store_denied")
             params["store_root"] = str(root)
-        for directory in (".ithz_mcp", ".ccg", ".ithz-ccg", ".ccg-sandbox"):
-            child = project / directory
-            if os.path.lexists(child) and child.resolve(strict=True) != child:
-                raise protocol.RpcError(-32003, "redirected_state_directory")
+        folders = (".ccg", ".ithz-ccg", ".ccg-sandbox") if method.startswith("ccg_") else (".ithz_mcp",)
+        for directory in folders:
+            _check_state(project, project / directory)
+        for item in ("project.md", "project.ithz", "AGENTS.md", "ITHZ_CONTEXT.md"):
+            checked_path(project / item, project)
         yield project
     finally:
         _roots.reset(token)

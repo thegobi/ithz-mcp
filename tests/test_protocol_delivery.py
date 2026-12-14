@@ -138,6 +138,109 @@ class Protocol(unittest.TestCase):
             self.assertLessEqual(len(rpc.encoded(contracts.envelope(req_id, result, budget))), budget)
             return result
 
+    def test_rejected_first_append_does_not_initialize(self):
+        for spec in ({"text": "   "}, {"text": "test", "supersedes": ["evt_000003"]},
+                     {"text": "clean", "source": "   "}):
+            req = frame("ithz_archive_append_event", {"kind": "note", **spec})
+            result = server.handle_line(json.dumps(req), self.project, "native-archive", "write-enabled")
+            self.assertTrue(result["result"]["isError"], result)
+            self.assertNotEqual(result["result"]["structuredContent"].get("commit_state"), "committed")
+            self.assertFalse(any(self.project.iterdir()))
+
+    def test_effective_arguments_are_singular_and_match(self):
+        from ithz_mcp import mcp_config
+        cfg = self.root / "sample.json"
+        (self.project / "project.md").write_text("boot")
+        for profile in ("native-archive", "legacy"):
+            for mode in ("read-only", "write-enabled"):
+                config = mcp_config.config_template(self.project, "codex", profile, mode)
+                item = config["mcpServers"]["ithz-mcp"]
+                def valid():
+                    cfg.write_text(json.dumps(config), "utf-8")
+                    return mcp_config.validate_config(cfg)["passed"]
+                self.assertTrue(valid())
+                for extra in ("--mode=write-enabled", "--protocol=direct", "--project=" + str(self.root),
+                              "--storage-profile=legacy", "--mo=read-only", "--smoke", "--project"):
+                    item["args"].append(extra)
+                    self.assertFalse(valid(), extra)
+                    item["args"].pop()
+                orig = item["args"].copy()
+                index = orig.index("--mode")
+                item["args"][index:index+2] = ["--mode=" + mode]
+                self.assertTrue(valid())
+                item["args"] = orig
+                item["args"][orig.index("--project")+1] = str(self.root)
+                self.assertFalse(valid())
+
+    def test_nested_state_redirects_denied_in_both_servers(self):
+        import subprocess
+        sibling = self.root / "other"
+        sibling.mkdir()
+        (sibling / "index.json").write_text(json.dumps({"files": [], "sentinel": "outside"}))
+        (sibling / "manifest.json").write_text(json.dumps({"sentinel": "outside"}))
+        for sub, api, name, args in (
+            (".ithz_mcp/index", server, "ithz_why_file", {"path": "README.md"}),
+            (".ithz-ccg/cases/ccg_fake", court, "ccg_get_case", {"case_id": "ccg_fake"})):
+            link = self.project / sub
+            link.parent.mkdir(parents=True)
+            try:
+                link.symlink_to(sibling, target_is_directory=True)
+            except OSError:
+                if os.name != "nt":
+                    raise
+                subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                                "New-Item -ItemType Junction -Path $env:TEST_LINK -Target $env:TEST_DIR | Out-Null"],
+                               env={**os.environ, "TEST_LINK": str(link), "TEST_DIR": str(sibling)}, check=True)
+            self.assertEqual(link.resolve(), sibling.resolve())
+            reply = api.handle_line(json.dumps(frame(name, args)), self.project)
+            self.assertNotIn("outside", json.dumps(reply))
+            self.assertEqual(reply["result"]["structuredContent"]["error_code"], "redirected_state_entry")
+
+    def test_profile_status_and_bad_checks_survive_truncation(self):
+        res = self.deliver("ithz_context_status", {}, {"storage_profile": "native-archive", "tools": [],
+                  "index_exists": False, "archive_exists": True, "safe_verify_ok": True})
+        self.assertTrue(res["structuredContent"]["_ithz"]["complete"])
+        large = "a" * 100000
+        case = self.deliver("ccg_get_case", {}, {
+            "manifest": {"case_id": "ccg_001"}, "events": [large],
+            "final": {"case_id": "ccg_001", "final_verdict": "STOP", "formal_reasons": ["blocked"],
+                      "capability_token": "must-not-appear"}})
+        self.assertTrue(case["structuredContent"]["_ithz"]["truncated"])
+        self.assertNotIn("must-not-appear", json.dumps(case))
+        self.assertEqual(case["structuredContent"]["final"]["final_verdict"], "STOP")
+        self.assertEqual(case["structuredContent"]["final"]["formal_reasons"], ["blocked"])
+        for name, flag in (("ccg_verify_case", "valid"), ("ithz_archive_status", "memory_synthesis_valid"),
+                           ("ithz_archive_status", "project_ledger_valid")):
+            res = self.deliver(name, {}, {flag: False, "text": large})
+            self.assertIs(res["structuredContent"][flag], False)
+            self.assertEqual(res["structuredContent"]["_ithz"]["status"], "invalid_source")
+
+    def test_empty_case_and_limit_probe(self):
+        folder = self.project / ".ithz-ccg" / "cases" / "ccg_001"
+        folder.mkdir(parents=True)
+        def invoke(name, args):
+            return court.handle_line(json.dumps(frame(name, args)), self.project)["result"]["structuredContent"]
+        self.assertFalse(invoke("ccg_verify_case", {"case_id": "ccg_001"})["valid"])
+        (folder / "manifest.json").write_text('{"case_id":"ccg_001"}')
+        result = invoke("ccg_list_cases", {"limit": 1})
+        self.assertTrue(result["_ithz"]["complete"])
+        self.assertEqual(result["_ithz"]["total"], 1)
+
+    def test_no_empty_contract_no_metrics_into_project(self):
+        with patch.dict(os.environ, {"ITHZ_METRICS_DIR": str(self.project)}):
+            server.handle_line(json.dumps(frame("ithz_context_status", {})), self.project)
+        self.assertFalse(any(self.project.iterdir()))
+        for schema in server.mcp_tool_schemas("native-archive", "write-enabled") + court.tool_schemas():
+            name = schema["name"]
+            self.assertTrue(contracts.domain_keys(name))
+            self.assertFalse(self.deliver(name, {}, {})["structuredContent"]["_ithz"]["complete"], name)
+
+    def test_export_measures_only_delivered_rows(self):
+        rows = [{"event_id": f"evt_{n:06}", "text": "z"*2400} for n in range(1,8)]
+        res = self.deliver("ithz_archive_search_context", {}, {"rows": rows}, 16000)["structuredContent"]
+        self.assertLess(len(res["rows"]), len(rows))
+        self.assertEqual(res["_ithz"]["operation"]["source_ids"], [r["event_id"] for r in res["rows"]])
+
     def test_domain_data_preserved(self):
         for name, value in (("ithz_can_i_claim", {"can_claim": False, "reason": "blocked"}),
                             ("ithz_archive_status", {"safe_verify_ok": False, "archive_error": "invalid"}),

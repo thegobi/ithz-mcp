@@ -1055,6 +1055,17 @@ def command_development_workflow(args: argparse.Namespace) -> int:
     return 5 if result.get("state") in {"blocked", "correcting"} else 0
 
 
+class _Once(argparse.Action):
+    """Make the effective host policy unambiguous, also for --option=value."""
+    def __call__(self, parser, namespace, values, option_string=None):
+        seen = set(getattr(namespace, "_provided", ()))
+        if self.dest in seen:
+            parser.error("repeated MCP server option")
+        seen.add(self.dest)
+        namespace._provided = seen
+        setattr(namespace, self.dest, values)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ithz-mcp", description="Local deterministic agent work memory CLI.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1121,11 +1132,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--verbose", action="store_true")
     p.set_defaults(func=command_self_test)
 
-    p = sub.add_parser("mcp-server")
-    p.add_argument("--project", default=".")
-    p.add_argument("--mode", default="read-only", choices=["read-only", "write-enabled"])
-    p.add_argument("--protocol", default="mcp", choices=["mcp", "direct"])
-    p.add_argument("--storage-profile", default="legacy", choices=["legacy", "native-archive"])
+    p = sub.add_parser("mcp-server", allow_abbrev=False)
+    p.add_argument("--project", action=_Once, default=".")
+    p.add_argument("--mode", action=_Once, default="read-only", choices=["read-only", "write-enabled"])
+    p.add_argument("--protocol", action=_Once, default="mcp", choices=["mcp", "direct"])
+    p.add_argument("--storage-profile", action=_Once, default="legacy", choices=["legacy", "native-archive"])
     p.add_argument("--smoke", action="store_true")
     p.set_defaults(func=command_mcp_server)
 

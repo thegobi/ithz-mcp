@@ -2386,6 +2386,51 @@ def _check_history(project: Path, exe: str, events: list[dict], manifest: dict, 
     return history.validate_manifest(manifest, events, raw)
 
 
+def _prepare_appends(event_specs, events, git):
+    """Validate a batch in its entirety on a private event list."""
+    appended: list[dict[str, Any]] = []
+    prior_ids = {row["event_id"] for row in events}
+    for spec in event_specs:
+        if (not isinstance(spec, dict) or not isinstance(spec.get("text"), str)
+                or not isinstance(spec.get("source", "manual"), str) or not isinstance(spec.get("kind", "note"), str)
+                or not isinstance(spec.get("tags", []), list) or not all(isinstance(t, str) for t in spec.get("tags", []))
+                or not isinstance(spec.get("metadata", {}), dict)):
+            raise ValueError("invalid_event_shape")
+        spec = sanitize_json_value(spec)
+        kind = sanitize_text(str(spec.get("kind", "note")))
+        text = sanitize_text(str(spec.get("text", "")))
+        source = sanitize_text(str(spec.get("source", "manual")))
+        tags = sorted(sanitize_text(str(t)) for t in spec.get("tags", []) if str(t))
+        if not text.strip():
+            raise ValueError("event text is required")
+        if redaction_block_reason(text):
+            raise ValueError("secret_like_event_text_blocked")
+        event_id = f"evt_{len(events) + 1:06d}"
+        event = {
+            "schema": "ithz_mcp_memory_event_v1",
+            "event_id": event_id,
+            "kind": kind,
+            "source": source,
+            "tags": tags,
+            "text": text,
+            "supersedes": spec.get("supersedes"),
+        }
+        metadata = spec.get("metadata")
+        if isinstance(metadata, dict) and metadata:
+            event["metadata"] = sanitize_json_value(metadata)
+        if git is not None:
+            event["git"] = git
+        _validate_new_event_payload(event, events)
+        event["semantic_event_hash"] = history.content_hash(event)
+        errors = history.event_errors(event, len(events)+1, prior_ids)
+        if errors:
+            raise ValueError(",".join(errors))
+        prior_ids.add(event_id)
+        events.append(event)
+        appended.append(event)
+    return appended
+
+
 @generations.consistent
 def archive_append_events(
     project: Path,
@@ -2418,7 +2463,12 @@ def archive_append_events(
     if not project_archive_path(active_root).exists():
         if expected_archive_sha256 is not None:
             raise GenerationConflict("archive hash precondition failed: missing archive")
-        build_native_archive(active_root, native_exe)
+        initial_git = _archive_safe_git_metadata(git_status(active_root)) if include_git else None
+        _prepare_appends(event_specs, [], initial_git)
+        created = build_native_archive(active_root, native_exe)
+        info = current_operation()
+        if info is not None and created.get("created") and "commit_id" in info:
+            info["initialization_id"] = info.pop("commit_id")
     exe = locate_native_ithz(native_exe)
     git = _archive_safe_git_metadata(git_status(active_root)) if include_git else None
     last_error: RuntimeError | None = None
@@ -2439,6 +2489,8 @@ def archive_append_events(
         if previous is not None:
             if previous["request_hash"] != request_hash:
                 raise history.OperationConflict("operation_id_content_conflict")
+            if info is not None:
+                info.update(outcome="replayed")
             return {"appended": False, "appended_count": 0, "replayed": True, "operation_id": oid,
                     "active_memory_zone": active_zone.active_memory_zone, "event_count": len(events),
                     "events": events[previous["first"]-1:previous["last"]],
@@ -2450,41 +2502,7 @@ def archive_append_events(
         if expected_archive_sha256 is not None and current_hash != expected_archive_sha256:
             raise GenerationConflict("archive evidence precondition failed; candidate must be revalidated")
         event_count_before = len(events)
-        appended: list[dict[str, Any]] = []
-        prior_ids = {row["event_id"] for row in events}
-        for spec in event_specs:
-            spec = sanitize_json_value(spec)
-            kind = sanitize_text(str(spec.get("kind", "note")))
-            text = sanitize_text(str(spec.get("text", "")))
-            source = sanitize_text(str(spec.get("source", "manual")))
-            tags = sorted(sanitize_text(str(t)) for t in spec.get("tags", []) if str(t))
-            if not text.strip():
-                raise ValueError("event text is required")
-            if redaction_block_reason(text):
-                raise ValueError("secret_like_event_text_blocked")
-            event_id = f"evt_{len(events) + 1:06d}"
-            event = {
-                "schema": "ithz_mcp_memory_event_v1",
-                "event_id": event_id,
-                "kind": kind,
-                "source": source,
-                "tags": tags,
-                "text": text,
-                "supersedes": spec.get("supersedes"),
-            }
-            metadata = spec.get("metadata")
-            if isinstance(metadata, dict) and metadata:
-                event["metadata"] = sanitize_json_value(metadata)
-            if git is not None:
-                event["git"] = git
-            _validate_new_event_payload(event, events)
-            event["semantic_event_hash"] = history.content_hash(event)
-            errors = history.event_errors(event, len(events)+1, prior_ids)
-            if errors:
-                raise ValueError(",".join(errors))
-            prior_ids.add(event_id)
-            events.append(event)
-            appended.append(event)
+        appended = _prepare_appends(event_specs, events, git)
         prompt_rows = _load_archive_jsonl_optional(active_root, PROMPT_LOG_PATH, str(exe))
         if extra_updates and PROMPT_LOG_PATH in extra_updates:
             proposed = history.rows(extra_updates[PROMPT_LOG_PATH])
@@ -2556,6 +2574,8 @@ def archive_append_events(
             time.sleep(min(.002 * 2**attempt, .125))
             continue
         update["operation_hash"] = op["hash"]
+        if info is not None:
+            info.update(outcome="committed")
         return sanitize_json_value({
             "appended": True,
             "replayed": False,

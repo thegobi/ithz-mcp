@@ -29,7 +29,21 @@ REQUIRED = {
     "create_replication_pack_record": "created pack_id", "workflow_plan": "steps",
     "workflow_memory_summary": "workflow_id memory_written", "stream_begin": "session",
     "ccg_initialize_project": "constitution_hash", "ccg_status": "constitution_hash",
-    "ccg_verify_case": "valid",
+    "get_claim_evidence": "allowed_match blocked_match supporting_gates blocking_gates",
+    "get_project_ledger_summary": "claim_count blocked_claim_count",
+    "archive_record_prompt_response": "recorded",
+    "stream_add": "schema session", "stream_end": "schema session",
+    "ccg_get_case": "manifest evidence", "ccg_verify_case": "valid case_id event_count errors",
+    "ccg_execute_demo": "executed adapter", "ccg_memory_integrity_status": "schema projection_hash",
+    "ccg_memory_integrity_selftest": "passed benchmark_hash",
+    "ccg_prepare_code_review": "schema evidence_hash", "ccg_run_code_review": "schema ready_for_pr",
+    "ccg_check_pr_review": "schema ready_for_pr",
+    **{key: "recorded records new_record_count deduplicated_count" for key in
+       ("record_workflow_rule", "record_project_decision", "record_gate_rule", "record_risk_rule", "ingest_user_instruction")},
+    **{"workflow_" + key: "workflow_id state blockers" for key in
+       ("status", "prepare", "begin_step", "record_result", "run_check", "record_review", "resume", "cancel")},
+    **{"ccg_mcp36_canary_" + key: "configured active reason" for key in ("enable", "pause", "status")},
+    **{"ccg_run_" + key: "case_id final_verdict ledger_verification" for key in ("case", "final_case", "mcp36_canary_case")},
 }
 
 
@@ -38,7 +52,7 @@ def domain_keys(name):
         return [PAGED[name]]
     if name.endswith("context_pack"):
         return ["text", "bytes"]
-    return REQUIRED.get(name.removeprefix("ithz_"), "").split()
+    return REQUIRED[name.removeprefix("ithz_")].split()
 
 
 def describe(tool, read_only):
@@ -74,6 +88,13 @@ def describe(tool, read_only):
         out["if"] = {"properties": {"_ithz": {"properties": {"complete": {"const": True}}}}}
         out["then"] = {"required": keys}
         types = {"rows": "array", "value": "array", "text": "string", "bytes": "integer",
+                 "operation_id": "string", "case_id": "string", "final_verdict": "string",
+                 "configured": "boolean", "passed": "boolean", "ready_for_pr": "boolean",
+                 "records": "array", "errors": "array", "ledger_verification": "object",
+                 "manifest": "object", "evidence": "object", "recorded": "boolean",
+                 "claim_count": "integer", "blocked_claim_count": "integer",
+                 "new_record_count": "integer", "deduplicated_count": "integer",
+                 "supporting_gates": "array", "blocking_gates": "array",
                  "reasons": "array", "tools": "array", "event_count": "integer", "steps": "array",
                  "event": "object", "update": "object", "valid": "boolean", "can_claim": "boolean",
                  "appended": "boolean", "replayed": "boolean", "accepted": "boolean", "active": "boolean"}
@@ -97,22 +118,31 @@ def envelope(req_id, value, budget: int):
         "original_response_bytes": size}}
 
 
-def keep_receipts(obj):
-    if not isinstance(obj, dict):
+def keep_receipts(obj, depth=0):
+    if not isinstance(obj, dict) or depth > 3:
         return {}
     result = {}
     keep = ("status state appended appended_count accepted active finalized queued replayed task_id job_id "
             "operation_id operation_hash commit_id event_id event_count semantic_event_hash checkpoint_hash "
             "request_hash memory_synthesis_hash archive_sha256_before archive_sha256_after workflow_id "
             "case_id verdict can_claim safe_verify_ok append_only_valid blocked complete profile_id "
-            "fallback_required index_valid revision session ok")
+            "fallback_required index_valid revision session ok final_verdict semantic_verdict valid "
+            "memory_synthesis_valid project_ledger_valid approved advisory_only cross_lab_quorum "
+            "integrity_valid evidence_hash generation precondition_checked exists archive_exists "
+            "reason error_code error_status commit_state ready_for_pr source_status recorded admission "
+            "memory_written released recorded_utc workflow_id state authority action_permitted")
     for key in keep.split():
         val = obj.get(key)
         if isinstance(val, (bool, int)) or (isinstance(val, str) and len(encoded(val)) <= 256):
             result[key] = val
-    for key in ("append", "update", "event", "snapshot", "prompt_update"):
+    for key in ("formal_reasons", "errors", "limitations", "missing_evidence", "constraints"):
+        values = obj.get(key)
+        if isinstance(values, list):
+            result[key] = [v for v in values[:8] if isinstance(v, str) and len(encoded(v)) <= 192]
+            result[key + "_count"] = len(values)
+    for key in ("append", "update", "event", "snapshot", "prompt_update", "manifest", "final", "ledger_verification"):
         if isinstance(obj.get(key), dict):
-            result[key] = keep_receipts(obj[key])
+            result[key] = keep_receipts(obj[key], depth + 1)
     return result
 
 
@@ -131,10 +161,13 @@ def view(value):
 def describe_delivery(data, method, info, args, offset, more, count, next_cursor):
     invalid = any(data.get(k) is False for k in ("safe_verify_ok", "index_valid", "memory_synthesis_valid",
                   "append_only_valid", "project_ledger_valid", "valid")) or bool(data.get("archive_error"))
-    absent = any(data.get(k) is False for k in ("exists", "index_exists", "archive_exists"))
+    absent = any(data.get(k) is False for k in ("exists", "archive_exists"))
+    absent |= data.get("index_exists") is False and data.get("storage_profile") != "native-archive"
     shortened = bool(data.get("truncated") or data.get("budget_truncated") or data.get("not_delivered") or more)
     partial = any(data.get(k) for k in ("fallback_required", "missing_evidence", "preflight_only", "queued"))
     partial |= data.get("complete") is False
+    if isinstance(data.get("ledger_verification"), dict) and data["ledger_verification"].get("valid") is False:
+        invalid = True
     if data.get("error_code"):
         state = data.get("error_status", "error")
     elif invalid or absent:
@@ -154,7 +187,7 @@ def describe_delivery(data, method, info, args, offset, more, count, next_cursor
         total = None
     if type(total) is not int:
         total = None
-    gen = info.get("generation_after")
+    gen = info.get("generation_after") or data.get("generation")
     settings = {k: {"requested": args[k], "effective": min(args[k], CONTEXT_LIMIT)}
                 for k in ("target_bytes", "max_bytes") if type(args.get(k)) is int}
     return {
@@ -172,7 +205,11 @@ def describe_delivery(data, method, info, args, offset, more, count, next_cursor
 def _output(data):
     meta = data["_ithz"]
     # Text-only clients receive the same domain decisions and delivery status.
-    if isinstance(data.get("text"), str) and any(k.endswith("pack_hash") for k in data):
+    if meta["tool"] in ("ithz_archive_finalize_task", "ithz_archive_auto_checkpoint") and not data.get("error_code"):
+        receipt = keep_receipts(data)
+        receipt["_ithz"] = {k: meta[k] for k in ("status", "complete", "truncated", "generation", "request_id")}
+        body = encoded(receipt).decode("utf-8")
+    elif isinstance(data.get("text"), str) and any(k.endswith("pack_hash") for k in data):
         status = {k: meta[k] for k in ("status", "complete", "truncated", "generation")}
         status["budgets"] = meta["budgets"]
         status.update({k: data[k] for k in ("fallback_required", "missing_evidence", "not_delivered")
@@ -187,10 +224,12 @@ def _output(data):
 def tool_result(req_id, method, args, value, info, budget):
     data = view(value)
     field = PAGED.get(method)
+    if field and isinstance(info.get("_search"), dict) and field in data:
+        data.update(info["_search"])
     rows = data.get(field) if field else None
     n = len(rows) if isinstance(rows, list) else None
     if n is not None:
-        observability.sources(r.get("event_id") for r in rows if isinstance(r, dict))
+        info["candidate_sources_count"] = n
     offset = 0
     cursor = args.get("page_cursor")
     identity = None
@@ -217,6 +256,7 @@ def tool_result(req_id, method, args, value, info, budget):
         if n is not None:
             count = end - offset
             body[field] = rows[offset:end]
+            observability.sources(r.get("event_id") for r in body[field] if isinstance(r, dict))
             if end < n:
                 next_cursor = f"{identity}:{end}"
             if more or end < n or offset:
@@ -247,14 +287,25 @@ def tool_result(req_id, method, args, value, info, budget):
             else:
                 high = mid - 1
         if best:
-            return best
+            return render(offset + best["structuredContent"]["_ithz"]["count"])[0]
+    observability.sources(())
     summary = keep_receipts(data)
     summary.update(truncated=True, fallback_required=True, complete=False, original_response_bytes=size,
                    truncation_reason="max_response_bytes", max_response_bytes=budget,
                    original_sha256=hashlib.sha256(encoded(data)).hexdigest())
     meta = describe_delivery(summary, method, info, args, offset, False, 0, None)
     meta.update(total=data.get("total_matches", n), source_status=result["structuredContent"]["_ithz"]["status"])
-    return _output({**summary, "_ithz": meta})
+    packed = _output({**summary, "_ithz": meta})
+    if len(encoded(packed)) + len(encoded(req_id)) + 48 > budget:
+        # Even the summary cannot be delivered. Keep the decision and deny action.
+        desc = data.get("final") if isinstance(data.get("final"), dict) else data
+        essential = {k: v for k, v in keep_receipts(desc).items() if k in
+                     {"case_id", "final_verdict", "valid", "commit_id", "appended", "operation_id",
+                      "memory_synthesis_valid", "project_ledger_valid", "append_only_valid"}}
+        essential.update(truncated=True, fallback_required=True, action_permitted=False,
+                         reason="receipt_too_large", complete=False)
+        return _output({**essential, "_ithz": meta})
+    return packed
 
 
 def classify(exc):
@@ -280,6 +331,11 @@ def execute(req_id, name, args, run, budget, *, direct=False, channel="mcp"):
     with observability.operation(name, "direct_rpc" if direct else channel, req_id) as info:
         try:
             value = run()
+            if isinstance(value, dict):
+                if value.get("replayed") is True:
+                    info["outcome"] = "replayed"
+                elif value.get("queued") is True:
+                    info["outcome"] = "queued"
         except RpcError as exc:
             if exc.code in (-32601, -32602, -32001) or direct:
                 raise

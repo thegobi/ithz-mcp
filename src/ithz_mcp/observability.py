@@ -40,6 +40,9 @@ def operation(tool: str, transport: str = "library", request_id: str | int | Non
             "usage": None,
             "tool": tool, "transport": transport, "start_utc": now(),
             "version": VERSION, "build": BUILD_ID, "phases_ms": {}, "attempt": 1}
+    session = os.environ.get("ITHZ_SESSION_ID")
+    if session:
+        info["session_hash"] = hashlib.sha256(session.encode()).hexdigest()
     token = _current.set(info)
     start = time.perf_counter()
     try:
@@ -50,6 +53,7 @@ def operation(tool: str, transport: str = "library", request_id: str | int | Non
     finally:
         info.update(end_utc=now(), elapsed_ms=round((time.perf_counter()-start)*1000, 3))
         info.setdefault("status", "complete")
+        info["retry_count"] = max(info["attempt"]-1, 0)
         _current.reset(token)
         export(info)
 
@@ -75,7 +79,8 @@ def measure(name: str):
 _FIELDS = frozenset((
     "schema request_id rpc_id_hash operation_id_hash agent_hash agent_source tool transport "
     "start_utc end_utc elapsed_ms version build attempt generation_before generation_after "
-    "cache commit_id status error_type response_bytes usage source_ids source_ids_count"
+    "cache commit_id status error_type response_bytes usage source_ids source_ids_count "
+    "stream_session_hash session_hash outcome retry_count initialization_id candidate_sources_count"
 ).split())
 
 
@@ -95,6 +100,12 @@ def sources(ids):
         info.update(source_ids=ids[:64], source_ids_count=len(ids))
 
 
+def protect(*paths):
+    info = current()
+    if info is not None:
+        info.setdefault("_protected", set()).update(Path(p).resolve() for p in paths)
+
+
 def export(info):
     # Host-supplied, pre-created, outside data roots. One exclusive file per
     # request. Logging failure may not change the result of a confirmed write.
@@ -103,7 +114,7 @@ def export(info):
         return
     try:
         base = Path(folder)
-        if base.resolve(strict=True) != base:
+        if base.resolve(strict=True) != base or any(base.is_relative_to(p) for p in info.get("_protected", ())):
             return
         path = base / (info["request_id"] + ".json")
         fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)

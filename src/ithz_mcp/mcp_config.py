@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+from . import history
 import shutil
 import subprocess
 import sys
@@ -50,6 +53,7 @@ def config_template_with_mode(project: Path, client: str = "codex", storage_prof
             storage_profile,
         ],
         "env": {},
+        "project": str(project),
         "read_only": mode == "read-only",
         "mode": mode,
         "protocol": protocol,
@@ -133,8 +137,30 @@ def _server_from_config(config: dict[str, Any]) -> dict[str, Any]:
     return server
 
 
+def _effective(args):
+    from .cli import build_parser
+    if not isinstance(args, list) or not all(isinstance(a, str) and "\\x00" not in a for a in args):
+        return None
+    args = list(args)
+    while args and args[0] in ("-I", "-B", "-u", "-X"):
+        if args.pop(0) == "-X" and (not args or args.pop(0) not in ("utf8", "utf8=1")):
+            return None
+    if args[:3] != ["-m", "ithz_mcp", "mcp-server"]:
+        return None
+    try:
+        # Never dispatch. Suppress argparse output, including potentially sensitive values.
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            effective = build_parser().parse_args(args[2:])
+        if (effective.smoke or getattr(effective, "_provided", set()) !=
+                {"mode", "protocol", "project", "storage_profile"} or not Path(effective.project).is_absolute()):
+            return None
+        return effective
+    except (ValueError, SystemExit):
+        return None
+
+
 def validate_config(config_path: Path) -> dict[str, Any]:
-    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config = history.loads(config_path.read_bytes())
     server = _server_from_config(config)
     command = server.get("command")
     args = server.get("args", [])
@@ -142,17 +168,20 @@ def validate_config(config_path: Path) -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
     command_ok = isinstance(command, str) and (Path(command).exists() or shutil.which(command) is not None)
     rows.append({"check": "command_exists", "passed": command_ok, "value": command})
-    args_ok = isinstance(args, list) and "mcp-server" in args and "--mode" in args and ("read-only" in args or "write-enabled" in args)
-    rows.append({"check": "args_server_invocation_valid", "passed": args_ok, "value": " ".join(str(a) for a in args) if isinstance(args, list) else ""})
-    protocol = "mcp" if isinstance(args, list) and "--protocol" in args and "mcp" in args else server.get("protocol", "direct")
-    project = extract_project_from_server(server)
-    rows.append({"check": "project_path_exists", "passed": project.exists(), "value": str(project)})
-    server_mode = str(server.get("mode") or ("read-only" if server.get("read_only") is True else "write-enabled"))
+    effective = _effective(args)
+    args_ok = effective is not None
+    rows.append({"check": "args_server_invocation_valid", "passed": args_ok})
+    protocol = server.get("protocol", "direct")
+    project = Path(effective.project).resolve() if args_ok else config_path.resolve().parent
+    declared = server.get("project", str(project))
+    rows.append({"check": "project_path_exists", "passed": args_ok and project.is_dir()
+                 and isinstance(declared, str) and Path(declared).is_absolute()
+                 and Path(declared).resolve() == project, "value": str(project)})
+    server_mode = server.get("mode")
     rows.append({"check": "mode_valid", "passed": server_mode in {"read-only", "write-enabled"}, "value": server_mode})
-    profile = server.get("storage_profile", "legacy")
-    expected = {"--mode": server_mode, "--protocol": protocol, "--storage-profile": profile}
-    matches = args_ok and all(args.count(flag) == 1 and args.index(flag)+1 < len(args)
-                              and args[args.index(flag)+1] == value for flag, value in expected.items())
+    profile = server.get("storage_profile")
+    matches = (args_ok and effective.mode == server_mode and effective.protocol == protocol
+               and effective.storage_profile == profile)
     rows.append({"check": "profile_matches_process", "passed": matches and server.get("read_only") is (server_mode == "read-only")})
     rows.append({"check": "declared_catalog_matches_profile", "passed": profile in ("legacy", "native-archive") and
                  tools == active_tools(profile, server_mode)})
@@ -166,19 +195,15 @@ def validate_config(config_path: Path) -> dict[str, Any]:
     rows.append({"check": "memory_first_bootstrap_file_exists", "passed": (project / "project.md").exists(), "value": str(project / "project.md")})
     rows.append({"check": "ithz_mcp_build_id_present", "passed": isinstance(server.get("ithz_mcp_build_id"), str) and bool(server.get("ithz_mcp_build_id")), "value": server.get("ithz_mcp_build_id")})
     rows.append({"check": "no_write_tools_exposed", "passed": server_mode == "write-enabled" or not (tools & WRITE_TOOL_NAMES), "value": ",".join(sorted(tools & WRITE_TOOL_NAMES))})
-    rows.append({"check": "write_enabled_explicit", "passed": server_mode == "read-only" or ("write-enabled" in args and server.get("read_only") is False), "value": server_mode})
+    rows.append({"check": "write_enabled_explicit", "passed": server_mode == "read-only" or (matches and effective.mode == "write-enabled" and server.get("read_only") is False), "value": server_mode})
     return {"config": str(config_path), "project": str(project), "passed": all(bool(r["passed"]) for r in rows), "rows": rows, "server": server}
 
 
 def extract_project_from_server(server: dict[str, Any]) -> Path:
-    args = server.get("args", [])
-    if not isinstance(args, list):
-        raise ValueError("args_must_be_list")
-    if "--project" in args:
-        idx = args.index("--project")
-        if idx + 1 < len(args):
-            return Path(str(args[idx + 1])).resolve()
-    return Path(".").resolve()
+    parsed = _effective(server.get("args"))
+    if parsed is None:
+        raise ValueError("invalid_mcp_invocation")
+    return Path(parsed.project).resolve()
 
 
 def scripted_client_smoke(config_path: Path, transcript_path: Path | None = None) -> dict[str, Any]:
@@ -187,6 +212,8 @@ def scripted_client_smoke(config_path: Path, transcript_path: Path | None = None
         return {"passed": False, "validation": validation, "transcript": []}
     server = validation["server"]
     command = str(server["command"])
+    if not Path(command).is_absolute() or Path(command).absolute() != Path(sys.executable).absolute():
+        raise ValueError("smoke_requires_current_interpreter")
     args = [str(a) for a in server["args"]]
     project = validation["project"]
     requests: list[Any] = [
@@ -210,7 +237,7 @@ def scripted_client_smoke(config_path: Path, transcript_path: Path | None = None
     transcript: list[dict[str, Any]] = []
     proc = subprocess.Popen([command, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="strict", bufsize=1)
     try:
-        protocol = "mcp" if "--protocol" in args and "mcp" in args else str(server.get("protocol", "direct"))
+        protocol = _effective(args).protocol
         if protocol == "direct":
             initial = proc.stdout.readline().strip() if proc.stdout else ""
             transcript.append({"event": "server_initial_status", "line": initial})

@@ -515,6 +515,11 @@ def mcp_tool_schemas(storage_profile: str = "legacy", server_mode: str = "read-o
         }, ["session", "name"]),
         _tool_schema("ithz_stream_end", "Seal the session and return the local archive path and its SHA-256.", session, ["session"]),
     ])
+    if storage_profile == "legacy":
+        for schema in schemas:
+            if schema["name"] in ("ithz_search_context", "ithz_get_context_pack", "ithz_focus_context_pack"):
+                for key in ("memory_zone", "memory_zone_path"):
+                    schema["inputSchema"]["properties"].pop(key, None)
     allowed = active_tools(storage_profile, server_mode)
     return [contracts.describe(schema, schema["name"] not in WRITE_TOOLS | stream_archive.NAMES)
             for schema in schemas if schema["name"] in allowed]
@@ -550,6 +555,7 @@ def _why_file_readonly(project: Path, rel_path: str) -> dict[str, Any]:
 
 
 def call_tool(method: str, params: dict[str, Any], default_project: Path, storage_profile: str = "legacy", server_mode: str = "read-only") -> Any:
+    observability.protect(default_project)
     if method in {"ithz_record_task_summary", "ithz_context_commit", "ithz_update_after_task"}:
         raise RpcError(-32001, "write_back_disabled_in_read_only_phase")
     params = rpc.checked_args(mcp_tool_schemas(storage_profile, server_mode), method, params)
@@ -579,8 +585,12 @@ def _dispatch(method: str, params: dict[str, Any], default_project: Path, storag
             raise RpcError(-32602, "invalid_params", {"missing": "query"})
         limit = int(params.get("limit", 10))
         if storage_profile == "native-archive":
-            return native_archive_search(project, query, limit, None, str(params.get("memory_zone", "nearest")), params.get("memory_zone_path"))["rows"]
-        return search_index(load_index_readonly(project), query, limit)
+            result = native_archive_search(project, query, limit, None, str(params.get("memory_zone", "nearest")), params.get("memory_zone_path"))
+            observability.current()["_search"] = {k: v for k, v in result.items() if k != "rows"}
+            return result["rows"]
+        matches = search_index(load_index_readonly(project), query, limit + 1)
+        observability.current()["_search"] = {"has_more": len(matches) > limit}
+        return matches[:limit]
     if method == "ithz_get_context_pack":
         query = params.get("query")
         if not isinstance(query, str):
@@ -747,7 +757,8 @@ def _dispatch(method: str, params: dict[str, Any], default_project: Path, storag
         task = params.get("task")
         if not all(isinstance(v, str) for v in (prompt, response, task)):
             raise RpcError(-32602, "invalid_params", {"missing": "prompt_response_or_task"})
-        return native_archive_record_prompt_response(project, Path(str(prompt)), Path(str(response)), str(task), str(params.get("mode", "summary")), None, str(params.get("memory_zone", "nearest")), params.get("memory_zone_path"))
+        result = native_archive_record_prompt_response(project, Path(str(prompt)), Path(str(response)), str(task), str(params.get("mode", "summary")), None, str(params.get("memory_zone", "nearest")), params.get("memory_zone_path"))
+        return {"recorded": bool(result.get("record")), **result}
     if method == "ithz_archive_adopt_project_workflow":
         if server_mode != "write-enabled":
             raise RpcError(-32001, "write_back_disabled_in_read_only_phase")
