@@ -166,6 +166,35 @@ store.archive_append_event(Path(sys.argv[1]),'note','resume',operation_id='resum
                                                          references=[{"link": "prompt_000001"}])[1])
         self.assertTrue(git_merge_driver._merge_prompts(base, base, base, references=["response_000001"])[1])
 
+    def test_merge_retry_preserves_distinct_prompt_occurrences(self):
+        for count in (0, 1):
+            branches = []
+            for side in range(2):
+                directory = self.root / f"{count}-{side}"
+                directory.mkdir()
+                path = directory / "project.ithz"
+                shutil.copyfile(self.f, path)
+                if count or side:
+                    prompt, response = directory / "p.txt", directory / "r.txt"
+                    prompt.write_text(f"incoming {side}")
+                    response.write_text("answer")
+                    store.native_archive_record_prompt_response(directory, prompt, response, "task")
+                branches.append(path)
+            left, right = branches
+            first = git_merge_driver.git_merge_ithz(self.f, left, right, left)
+            self.assertFalse(first["merge_needed"], first)
+            self.assertEqual(first["prompt_summary_count"], count+1)
+            digest = sha256_file(left)
+            self.assertIn(digest, Path(first["report"]).read_text())
+            second = git_merge_driver.git_merge_ithz(self.f, left, right, left)
+            self.assertTrue(second["replayed"])
+            self.assertEqual(sha256_file(left), digest)
+            self.assertEqual(second["prompt_summary_count"], count+1)
+            alt = self.root / f"export{count}.ithz"
+            third = git_merge_driver.git_merge_ithz(self.f, left, right, alt)
+            self.assertTrue(third["replayed"])
+            self.assertEqual(sha256_file(alt), digest)
+
     def test_merge_candidate_swapped_before_publication(self):
         old = git_merge_driver.shutil.copyfile
         def inject(source, destination, *args, **kwargs):
@@ -176,3 +205,6 @@ store.archive_append_event(Path(sys.argv[1]),'note','resume',operation_id='resum
             with self.assertRaises(publication.GenerationConflict):
                 self.branches(("one", "two"), ("first", "second"))
         self.assertEqual(len(store._memory_events(self.root / "0")), 1)
+        report = (self.root / "0/project.ithz.merge_report.md").read_text()
+        self.assertIn("publication: pending", report)
+        self.assertNotIn("publication: committed", report)

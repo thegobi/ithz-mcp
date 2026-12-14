@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import os
 import shutil
 import re
 from . import generations, history, publication
@@ -228,7 +229,12 @@ def _merge_prompts(base, ours, theirs, references=(), floor=0):
         return [], ["invalid_prompt_identity"], 0
     if ours[:len(base)] != base or theirs[:len(base)] != base:
         return [], ["historical_prompt_modified"], 0
-    refs = {hit for content in references for hit in re.findall(
+    # Free text can also be the only durable citation. Identity fields on a
+    # prompt are not references to a different prompt.
+    prompt_refs = [{k: v for k, v in p.items() if k not in
+                    {"record_id", "prompt_id", "response_id", "merged_from_record_id"}}
+                   for p in (*ours, *theirs)]
+    refs = {hit for content in (*references, *prompt_refs) for hit in re.findall(
         r"(?i)(?:pr|prompt|response)_\d{6,}", dumps(content).lower())}
 
     def linked(row):
@@ -338,6 +344,52 @@ def _merge_workflows(base_layers: dict[str, Any], ours_layers: dict[str, Any], t
     return merged, index, prompt_rows, conflicts
 
 
+def _merge_receipt(key, events, prompts):
+    body = {"pair_sha256": key, "event_count": len(events), "prompt_count": len(prompts),
+            "event_prefix": stable_json_hash(events), "prompt_prefix": stable_json_hash(prompts)}
+    return {**body, "hash": stable_json_hash(body)}
+
+
+def _replay_status(key, layers):
+    doc = layers["manifest"].get("merge_sources_v1", {})
+    if not isinstance(doc, dict):
+        raise ValueError("invalid_merge_sources")
+    if key not in doc:
+        return False
+    row = doc[key]
+    if not isinstance(row, dict):
+        raise ValueError("invalid_merge_receipt")
+    n, m = row.get("event_count"), row.get("prompt_count")
+    if (type(n) is not int or type(m) is not int or not 0 <= n <= len(layers["events"]) or
+            not 0 <= m <= len(layers["prompts"]) or
+            _merge_receipt(key, layers["events"][:n], layers["prompts"][:m]) != row):
+        raise ValueError("merge_receipt_prefix_mismatch")
+    return True
+
+
+def _safe_report(report, inputs):
+    report = report.absolute()
+    forbidden = {file.resolve() for file in inputs}
+    forbidden.update(Path(str(f)+suffix) for f in tuple(forbidden) for suffix in (".writer", ".lock"))
+    if report.resolve() in forbidden or report.is_symlink() or report.suffix.lower() in {".ithz", ".writer", ".lock"}:
+        raise ValueError("merge_report_aliases_archive")
+    if report.exists():
+        publication.regular_file(report)
+    report.parent.mkdir(parents=True, exist_ok=True)
+    return report
+
+
+def _report(report, lines, status, sha=None):
+    rows = [*lines, f"- publication: {status}", f"- output_sha256: {sha or 'unconfirmed'}"]
+    with tempfile.NamedTemporaryFile(dir=report.parent, prefix=".merge-", delete=False) as handle:
+        scratch = Path(handle.name)
+        handle.write(("\n".join(rows) + "\n").encode())
+    try:
+        os.replace(scratch, report)
+    finally:
+        scratch.unlink(missing_ok=True)
+
+
 def git_merge_ithz(base: Path, ours: Path, theirs: Path, out: Path, report: Path | None = None) -> dict[str, Any]:
     out = out.absolute()
     if out.resolve() in (base.resolve(), theirs.resolve()) and out.resolve() != ours.resolve():
@@ -350,6 +402,41 @@ def git_merge_ithz(base: Path, ours: Path, theirs: Path, out: Path, report: Path
     conflicts.extend(_validate_layer_payloads("base", base_layers))
     conflicts.extend(_validate_layer_payloads("ours", ours_layers))
     conflicts.extend(_validate_layer_payloads("theirs", theirs_layers))
+    if report is None:
+        report = out.with_suffix(out.suffix + ".merge_report.md")
+    report = _safe_report(report, (out, base, ours, theirs))
+    pair = stable_json_hash({"base": base_layers["archive_sha256"], "incoming": theirs_layers["archive_sha256"]})
+    originals = ((base, base_layers), (ours, ours_layers), (theirs, theirs_layers))
+    if not conflicts and _replay_status(pair, ours_layers):
+        private = any(p.get("local_only") or p.get("team_sync_allowed") is False for p in ours_layers["prompts"])
+        if private and out.resolve() != ours.resolve():
+            conflicts.append("private_prompts_require_separate_export")
+        else:
+            digest = ours_layers["archive_sha256"]
+            with _archive_write_lock(out, "git_merge_replay"):
+                for original, layers in originals:
+                    publication.check_generation(original, layers["archive_sha256"])
+                publication.check_generation(out, expected)
+                if expected != digest:
+                    with publication.stage(out) as folder:
+                        candidate = folder / "new.ithz"
+                        shutil.copyfile(ours, candidate)
+                        def same(path):
+                            publication.check_generation(path, digest)
+                            return _verify_candidate(path, locate_native_ithz())
+                        publication.publish(out, candidate, expected, same)
+                publication.check_generation(out, digest)
+            result = {"schema": "ithz_mcp_git_merge_result_v1", "base": str(base), "ours": str(ours),
+                      "theirs": str(theirs), "out": str(out), "report": str(report), "merge_needed": False,
+                      "conflicts": [], "event_count": len(ours_layers["events"]),
+                      "prompt_summary_count": len(ours_layers["prompts"]),
+                      "workflow_profile_count": len(ours_layers["workflow_profiles"]),
+                      "private_local_only_skipped": 0, "archive_sha256": digest, "replayed": True}
+            try:
+                _report(report, ["# ITHZ Merge Report"], "replayed", digest)
+            except OSError:
+                result["report_error"] = "post_commit_report_unavailable"
+            return result
     merged_events, event_conflicts = ([], []) if conflicts else _merge_events(
         base_layers["events"], ours_layers["events"], theirs_layers["events"],
         ours_layers["manifest"].get(history.CHAIN, []), theirs_layers["manifest"].get(history.CHAIN, []))
@@ -420,15 +507,8 @@ def git_merge_ithz(base: Path, ours: Path, theirs: Path, out: Path, report: Path
     ]
     if conflicts:
         report_lines.extend(["## Conflicts", *[f"- {c}" for c in conflicts], ""])
-    if report is None:
-        report = out.with_suffix(out.suffix + ".merge_report.md")
-    if report.resolve() in {file.resolve() for file in (out, base, ours, theirs)} or report.is_symlink():
-        raise ValueError("merge_report_aliases_archive")
-    if report.exists():
-        publication.regular_file(report)
-    report.parent.mkdir(parents=True, exist_ok=True)
-    report.write_text("\n".join(report_lines), encoding="utf-8")
-    result["report"] = str(report)
+    _report(report, report_lines, "conflict" if conflicts else "pending")
+    result.update(report=str(report), replayed=False)
     if conflicts:
         return result
     with _archive_project(ours) as project:
@@ -448,6 +528,12 @@ def git_merge_ithz(base: Path, ours: Path, theirs: Path, out: Path, report: Path
             "merged_workflow_profile_count": len(merged_workflows),
             "private_local_only_skipped": skipped_private,
         }
+        # Repeated delivery of this exact base/source pair is a receipt
+        # lookup. Keep separate identical observations from different origins.
+        sources = manifest.setdefault("merge_sources_v1", {})
+        if any(r.get("local_only") or r.get("team_sync_allowed") is False for r in ours_layers["prompts"]):
+            sources = manifest["merge_sources_v1"] = {}
+        sources[pair] = _merge_receipt(pair, merged_events, merged_prompts)
         layers = _derive_layered_indexes(merged_events, merged_prompts)
         manifest.update(current_index_hash=layers["current_index"]["current_index_hash"],
                         memory_synthesis_hash=layers["memory_synthesis"]["memory_synthesis_hash"],
@@ -481,6 +567,10 @@ def git_merge_ithz(base: Path, ours: Path, theirs: Path, out: Path, report: Path
                     raise ValueError("merge_output_inventory_mismatch")
             receipt = publication.publish(out, candidate, expected, verify_merge)
             result["archive_sha256"] = receipt["archive_sha256_after"]
+    try:
+        _report(report, report_lines, "committed", result["archive_sha256"])
+    except OSError:
+        result["report_error"] = "post_commit_report_unavailable"
     return result
 
 
