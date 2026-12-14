@@ -10,7 +10,8 @@ from typing import Any
 from .canonical_json import dumps
 from . import version_info
 from .branding import MCP_BRAND_TITLE, mcp_icon_metadata
-from .mcp_server import MAX_CONTEXT_PACK_BYTES, MAX_RESPONSE_BYTES, TOOLS, active_tools, _result
+from .mcp_server import MAX_CONTEXT_PACK_BYTES, MAX_RESPONSE_BYTES, TOOLS, WRITE_TOOLS, active_tools, _result
+from .stream_archive import NAMES as STREAM_TOOLS
 
 WRITE_TOOL_NAMES = {
     "ithz_update_after_task",
@@ -18,22 +19,8 @@ WRITE_TOOL_NAMES = {
     "ithz_context_commit",
     "context_push",
     "context_pull",
-    "ithz_archive_append_event",
-    "ithz_archive_auto_checkpoint",
-    "ithz_archive_finalize_task",
-    "ithz_archive_ingest_project_memory",
-    "ithz_archive_record_prompt_response",
-    "ithz_archive_adopt_project_workflow",
-    "ithz_workflow_ingest_prompt",
-    "ithz_record_workflow_rule",
-    "ithz_record_project_decision",
-    "ithz_record_gate_rule",
-    "ithz_record_risk_rule",
-    "ithz_ingest_user_instruction",
-    "ithz_add_claim",
-    "ithz_block_claim",
-    "ithz_add_reviewer_note",
-    "ithz_create_replication_pack_record",
+    *WRITE_TOOLS,
+    *STREAM_TOOLS,
 }
 
 
@@ -162,6 +149,13 @@ def validate_config(config_path: Path) -> dict[str, Any]:
     rows.append({"check": "project_path_exists", "passed": project.exists(), "value": str(project)})
     server_mode = str(server.get("mode") or ("read-only" if server.get("read_only") is True else "write-enabled"))
     rows.append({"check": "mode_valid", "passed": server_mode in {"read-only", "write-enabled"}, "value": server_mode})
+    profile = server.get("storage_profile", "legacy")
+    expected = {"--mode": server_mode, "--protocol": protocol, "--storage-profile": profile}
+    matches = args_ok and all(args.count(flag) == 1 and args.index(flag)+1 < len(args)
+                              and args[args.index(flag)+1] == value for flag, value in expected.items())
+    rows.append({"check": "profile_matches_process", "passed": matches and server.get("read_only") is (server_mode == "read-only")})
+    rows.append({"check": "declared_catalog_matches_profile", "passed": profile in ("legacy", "native-archive") and
+                 tools == active_tools(profile, server_mode)})
     rows.append({"check": "protocol_valid", "passed": protocol in {"mcp", "direct"}, "value": protocol})
     rows.append({"check": "max_response_bytes_present", "passed": isinstance(server.get("max_response_bytes"), int), "value": server.get("max_response_bytes")})
     rows.append({"check": "max_context_pack_bytes_present", "passed": isinstance(server.get("max_context_pack_bytes"), int), "value": server.get("max_context_pack_bytes")})
@@ -214,7 +208,7 @@ def scripted_client_smoke(config_path: Path, transcript_path: Path | None = None
         {"jsonrpc": "2.0", "id": "invalid", "method": "ithz_search_context", "params": {"project": project}},
     ]
     transcript: list[dict[str, Any]] = []
-    proc = subprocess.Popen([command, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+    proc = subprocess.Popen([command, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="strict", bufsize=1)
     try:
         protocol = "mcp" if "--protocol" in args and "mcp" in args else str(server.get("protocol", "direct"))
         if protocol == "direct":

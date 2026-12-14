@@ -1,0 +1,301 @@
+"""MCP tool contracts and delivery accounting. The stored document is always data."""
+from __future__ import annotations
+
+import hashlib
+
+from . import history, observability, protocol
+from .protocol import RpcError, encoded
+
+CONTEXT_LIMIT = 12_000
+
+# Families use the same receipt. Domain fields retain the names and types of the
+# direct result. Some statuses (missing archive, blocked claim, queued job) are unions.
+PAGED = {"ithz_archive_search_context": "rows", "ithz_search_context": "value",
+         "ithz_get_decision_log": "rows", "ithz_get_gate_history": "rows",
+         "ithz_list_allowed_claims": "rows", "ithz_list_blocked_claims": "rows",
+         "ithz_rag_search": "rows", "ccg_list_cases": "value"}
+STATUSES = ("complete", "empty", "partial", "truncated", "error", "invalid_source", "stale")
+REQUIRED = {
+    "context_status": "tools", "why_file": "known reasons", "archive_status": "exists archive",
+    "archive_zone_status": "active_memory_zone", "archive_memory_index_status": "event_count",
+    "workflow_profile_status": "exists", "durable_instruction_status": "exists",
+    "can_i_claim": "can_claim", "rag_status": "index_exists", "memory_integrity_status": "schema",
+    "archive_append_event": "appended operation_id replayed event update",
+    "archive_append_memory_record": "appended accepted active event update",
+    "archive_finalize_task": "finalized", "archive_auto_checkpoint": "finalized",
+    "archive_ingest_project_memory": "ingested", "archive_adopt_project_workflow": "adopted",
+    "workflow_ingest_prompt": "updated", "add_claim": "added claim_id",
+    "block_claim": "blocked claim_id", "add_reviewer_note": "added note_id",
+    "create_replication_pack_record": "created pack_id", "workflow_plan": "steps",
+    "workflow_memory_summary": "workflow_id memory_written", "stream_begin": "session",
+    "ccg_initialize_project": "constitution_hash", "ccg_status": "constitution_hash",
+    "ccg_verify_case": "valid",
+}
+
+
+def domain_keys(name):
+    if name in PAGED:
+        return [PAGED[name]]
+    if name.endswith("context_pack"):
+        return ["text", "bytes"]
+    return REQUIRED.get(name.removeprefix("ithz_"), "").split()
+
+
+def describe(tool, read_only):
+    name = tool["name"]
+    inputs = tool["inputSchema"]
+    fields = dict(inputs["properties"])
+    for setting in ("target_bytes", "max_bytes"):
+        if setting in fields:
+            fields[setting] = {**fields[setting], "maximum": 1_048_576,
+                               "description": "Budget request in bytes. Effective ceiling 12000, reported in delivery."}
+    if name in PAGED:
+        fields["page_cursor"] = {"type": "string", "pattern": "^[0-9a-f]{64}:[0-9]{1,9}$",
+                                 "description": "Continuation of this read in the identical generation."}
+    if name == "ithz_archive_append_event":
+        fields.update(operation_id={"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"},
+                      expected_archive_sha256={"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                      supersedes={"type": "array", "items": {"type": "string", "pattern": "^evt_[0-9]{6,}$"}})
+    tool["inputSchema"] = {**inputs, "properties": fields}
+    tool["annotations"] = {"readOnlyHint": read_only, "openWorldHint": name.startswith("ccg_") and not read_only}
+    receipt = {
+        "status": {"type": "string", "enum": list(STATUSES)},
+        "complete": {"type": "boolean"}, "count": {"type": ["integer", "null"]},
+        "total": {"type": ["integer", "null"]}, "offset": {"type": "integer"},
+        "next_cursor": {"type": ["string", "null"]}, "truncated": {"type": "boolean"},
+        "generation": {"type": ["string", "null"]}, "source": {"type": "string"},
+        "validity": {"type": "string"}, "request_id": {"type": "string"},
+        "operation_id_hash": {"type": ["string", "null"]}, "tool": {"const": name},
+    }
+    out = {"type": "object", "required": ["_ithz"],
+           "properties": {"_ithz": {"type": "object", "properties": receipt, "required": list(receipt)}}}
+    keys = domain_keys(name)
+    if keys:
+        out["if"] = {"properties": {"_ithz": {"properties": {"complete": {"const": True}}}}}
+        out["then"] = {"required": keys}
+        types = {"rows": "array", "value": "array", "text": "string", "bytes": "integer",
+                 "reasons": "array", "tools": "array", "event_count": "integer", "steps": "array",
+                 "event": "object", "update": "object", "valid": "boolean", "can_claim": "boolean",
+                 "appended": "boolean", "replayed": "boolean", "accepted": "boolean", "active": "boolean"}
+        for key in keys:
+            out["properties"][key] = {"type": types[key]} if key in types else {}
+    tool["outputSchema"] = out
+    return tool
+
+
+def envelope(req_id, value, budget: int):
+    result = {"jsonrpc": "2.0", "id": req_id, "result": value}
+    size = len(encoded(result))
+    if size <= budget:
+        return result
+    # Legacy direct method. Never replace a tools/call envelope with this object.
+    if isinstance(value, dict) and "structuredContent" in value:
+        raise RpcError(-32603, "response_exceeds_contract")
+    return {"jsonrpc": "2.0", "id": req_id, "result": {
+        **keep_receipts(value), "complete": False, "truncated": True,
+        "truncation_reason": "max_response_bytes", "max_response_bytes": budget,
+        "original_response_bytes": size}}
+
+
+def keep_receipts(obj):
+    if not isinstance(obj, dict):
+        return {}
+    result = {}
+    keep = ("status state appended appended_count accepted active finalized queued replayed task_id job_id "
+            "operation_id operation_hash commit_id event_id event_count semantic_event_hash checkpoint_hash "
+            "request_hash memory_synthesis_hash archive_sha256_before archive_sha256_after workflow_id "
+            "case_id verdict can_claim safe_verify_ok append_only_valid blocked complete profile_id "
+            "fallback_required index_valid revision session ok")
+    for key in keep.split():
+        val = obj.get(key)
+        if isinstance(val, (bool, int)) or (isinstance(val, str) and len(encoded(val)) <= 256):
+            result[key] = val
+    for key in ("append", "update", "event", "snapshot", "prompt_update"):
+        if isinstance(obj.get(key), dict):
+            result[key] = keep_receipts(obj[key])
+    return result
+
+
+def view(value):
+    """Keep the original domain result. Do not copy raw write payloads into a checkpoint."""
+    history.strict_value(value)
+    data = dict(value) if isinstance(value, dict) else {"value": value}
+    if "checkpoint_hash" in data or "ingested" in data:
+        if isinstance(data.get("append"), dict) and "events" in data["append"]:
+            appendix = dict(data["append"])
+            appendix["event_receipts"] = [keep_receipts(e) for e in appendix.pop("events")]
+            data["append"] = appendix
+    return data
+
+
+def describe_delivery(data, method, info, args, offset, more, count, next_cursor):
+    invalid = any(data.get(k) is False for k in ("safe_verify_ok", "index_valid", "memory_synthesis_valid",
+                  "append_only_valid", "project_ledger_valid", "valid")) or bool(data.get("archive_error"))
+    absent = any(data.get(k) is False for k in ("exists", "index_exists", "archive_exists"))
+    shortened = bool(data.get("truncated") or data.get("budget_truncated") or data.get("not_delivered") or more)
+    partial = any(data.get(k) for k in ("fallback_required", "missing_evidence", "preflight_only", "queued"))
+    partial |= data.get("complete") is False
+    if data.get("error_code"):
+        state = data.get("error_status", "error")
+    elif invalid or absent:
+        state = "invalid_source"
+    elif data.get("stale") is True:
+        state = "stale"
+    elif shortened:
+        state = "truncated"
+    elif partial:
+        state = "partial"
+    elif count == 0 or data.get("no_answer") is True:
+        state = "empty"
+    else:
+        state = "complete"
+    total = data.get("total_matches", count)
+    if more and "total_matches" not in data:
+        total = None
+    if type(total) is not int:
+        total = None
+    gen = info.get("generation_after")
+    settings = {k: {"requested": args[k], "effective": min(args[k], CONTEXT_LIMIT)}
+                for k in ("target_bytes", "max_bytes") if type(args.get(k)) is int}
+    return {
+        "schema": "ithz.delivery.v1", "budgets": settings, "tool": method, "status": state,
+        "complete": state in {"complete", "empty"}, "count": count, "total": total,
+        "offset": offset, "next_cursor": next_cursor, "truncated": shortened,
+        "generation": gen, "source": "archive" if gen else "tool",
+        "validity": ("invalid_or_unavailable" if state == "invalid_source" else
+                     "stale" if state == "stale" else "data_only"),
+        "request_id": info["request_id"], "operation_id_hash": info.get("operation_id_hash"),
+        "operation": observability.receipt(info),
+    }
+
+
+def _output(data):
+    meta = data["_ithz"]
+    # Text-only clients receive the same domain decisions and delivery status.
+    if isinstance(data.get("text"), str) and any(k.endswith("pack_hash") for k in data):
+        status = {k: meta[k] for k in ("status", "complete", "truncated", "generation")}
+        status["budgets"] = meta["budgets"]
+        status.update({k: data[k] for k in ("fallback_required", "missing_evidence", "not_delivered")
+                       if k in data})
+        body = data["text"] + "\n\n[ITHZ delivery] " + encoded(status).decode("utf-8")
+    else:
+        body = encoded(data).decode("utf-8")
+    return {"content": [{"type": "text", "text": body}], "structuredContent": data,
+            "isError": meta["status"] in {"error", "stale"} or bool(data.get("error_code"))}
+
+
+def tool_result(req_id, method, args, value, info, budget):
+    data = view(value)
+    field = PAGED.get(method)
+    rows = data.get(field) if field else None
+    n = len(rows) if isinstance(rows, list) else None
+    if n is not None:
+        observability.sources(r.get("event_id") for r in rows if isinstance(r, dict))
+    offset = 0
+    cursor = args.get("page_cursor")
+    identity = None
+    if n is not None:
+        # Page tokens are not grants. Re-run the authorized read before comparing.
+        stable = {k: v for k, v in data.items() if not k.endswith("_ms") and k != "cache_status"}
+        identity = hashlib.sha256(encoded([method, {k: v for k, v in args.items() if k != "page_cursor"},
+                                           info.get("generation_after"), stable])).hexdigest()
+        if cursor:
+            expected, suffix = cursor.split(":")
+            offset = int(suffix)
+            if identity != expected or not 0 < offset < n:
+                raise RpcError(-32012, "stale_or_invalid_cursor")
+    elif cursor:
+        raise RpcError(-32012, "stale_or_invalid_cursor")
+    more = bool(data.get("has_more"))
+    if n is not None and "has_more" not in data and "total_matches" not in data:
+        more = n >= args.get("limit", 20 if method == "ccg_list_cases" else 10) and (
+            method.endswith("search_context") or method in ("ithz_rag_search", "ccg_list_cases"))
+
+    def render(end):
+        body = dict(data)
+        next_cursor, count = None, None
+        if n is not None:
+            count = end - offset
+            body[field] = rows[offset:end]
+            if end < n:
+                next_cursor = f"{identity}:{end}"
+            if more or end < n or offset:
+                body.update(truncated=True, complete=False, fallback_required=True)
+                if "row_count" in body:
+                    body["row_count"] = count
+        status = describe_delivery(body, method, info, args, offset, more, count, next_cursor)
+        if n is not None and (not more or "total_matches" in data):
+            status["total"] = data.get("total_matches", n)
+        if status["complete"] and any(key not in body for key in domain_keys(method)):
+            status.update(status="partial", complete=False, contract_warning="required_field_unavailable")
+        body["_ithz"] = status
+        result = _output(body)
+        size = len(encoded({"jsonrpc": "2.0", "id": req_id, "result": result}))
+        return result, size
+
+    result, size = render(n)
+    if size <= budget:
+        return result
+    if n:
+        low, high, best = offset + 1, n - 1, None
+        while low <= high:
+            mid = (low + high) // 2
+            candidate, length = render(mid)
+            if length <= budget:
+                best = candidate
+                low = mid + 1
+            else:
+                high = mid - 1
+        if best:
+            return best
+    summary = keep_receipts(data)
+    summary.update(truncated=True, fallback_required=True, complete=False, original_response_bytes=size,
+                   truncation_reason="max_response_bytes", max_response_bytes=budget,
+                   original_sha256=hashlib.sha256(encoded(data)).hexdigest())
+    meta = describe_delivery(summary, method, info, args, offset, False, 0, None)
+    meta.update(total=data.get("total_matches", n), source_status=result["structuredContent"]["_ithz"]["status"])
+    return _output({**summary, "_ithz": meta})
+
+
+def classify(exc):
+    from .publication import GenerationConflict, ArchiveWriteLockError
+    if isinstance(exc, GenerationConflict):
+        return "generation_conflict", "stale"
+    if isinstance(exc, history.OperationConflict):
+        return "operation_content_conflict", "error"
+    if isinstance(exc, ArchiveWriteLockError):
+        return "writer_busy", "error"
+    if isinstance(exc, PermissionError):
+        return "not_authorized", "error"
+    if isinstance(exc, FileNotFoundError):
+        return "source_unavailable", "invalid_source"
+    if isinstance(exc, ValueError):
+        return "invalid_input_or_source", "invalid_source"
+    if isinstance(exc, OSError):
+        return "io_failure", "error"
+    return "operation_failed", "error"
+
+
+def execute(req_id, name, args, run, budget, *, direct=False, channel="mcp"):
+    with observability.operation(name, "direct_rpc" if direct else channel, req_id) as info:
+        try:
+            value = run()
+        except RpcError as exc:
+            if exc.code in (-32601, -32602, -32001) or direct:
+                raise
+            value = {"error_code": exc.message, "error_status": "invalid_source"}
+        except Exception as exc:
+            code, state = classify(exc)
+            if direct:
+                raise RpcError(-32010, code) from exc
+            value = {"error_code": code, "error_status": state,
+                     "commit_state": "committed" if "commit_id" in info else "unconfirmed"}
+            info["error_type"] = type(exc).__name__
+        with observability.phase("serialize_response"):
+            result = value if direct else tool_result(req_id, name, args, value, info, budget)
+            response = envelope(req_id, result, budget)
+            if not direct:
+                meta = result["structuredContent"]["_ithz"]
+                info["status"] = meta["status"]
+            info["response_bytes"] = len(encoded(response))
+        return response

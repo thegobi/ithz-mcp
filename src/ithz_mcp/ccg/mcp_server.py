@@ -1,14 +1,13 @@
 from __future__ import annotations
 
-import json
 import os
 import sys
 import argparse
 from pathlib import Path
 from typing import Any
 
-from .. import VERSION
-from ..canonical_json import dumps, sanitize_json_value
+from .. import VERSION, BUILD_ID, boundaries, contracts, generations, observability, protocol as rpc
+from ..protocol import RpcError
 from .court import CCG_VERSION, CourtRunner, initialize_project
 from .ledger import EvidenceLedger
 from .models import CodexAppServerBackend, ScriptedBackend
@@ -18,38 +17,12 @@ from .settings_store import effective_preferences
 MAX_RESPONSE_BYTES = 262144
 
 
-class RpcError(Exception):
-    def __init__(self, code: int, message: str, data: Any | None = None) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.data = data
-
-
-def _result(request_id: Any, value: Any) -> dict[str, Any]:
-    response = {"jsonrpc": "2.0", "id": request_id, "result": sanitize_json_value(value)}
-    if len(dumps(response).encode("utf-8")) > MAX_RESPONSE_BYTES:
-        return {
-            "jsonrpc": "2.0",
-            "id": request_id,
-            "result": {
-                "truncated": True,
-                "reason": "ccg_mcp_max_response_bytes",
-                "max_response_bytes": MAX_RESPONSE_BYTES,
-            },
-        }
-    return response
-
-
-def _error(request_id: Any, code: int, message: str, data: Any | None = None) -> dict[str, Any]:
-    error: dict[str, Any] = {"code": code, "message": message}
-    if data is not None:
-        error["data"] = sanitize_json_value(data)
-    return {"jsonrpc": "2.0", "id": request_id, "error": error}
+READS = {"ccg_status", "ccg_memory_integrity_status", "ccg_mcp36_canary_status",
+         "ccg_get_case", "ccg_verify_case", "ccg_list_cases", "ccg_memory_integrity_selftest"}
 
 
 def _schema(name: str, description: str, properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
-    return {
+    return contracts.describe({
         "name": name,
         "description": description,
         "inputSchema": {
@@ -58,7 +31,7 @@ def _schema(name: str, description: str, properties: dict[str, Any], required: l
             "required": required or [],
             "additionalProperties": False,
         },
-    }
+    }, name in READS)
 
 
 def tool_schemas() -> list[dict[str, Any]]:
@@ -191,17 +164,24 @@ def _backend_from_environment() -> Any:
     )
 
 
-def _runner(default_project: Path, arguments: dict[str, Any]) -> CourtRunner:
+def _runner(default_project: Path, arguments: dict[str, Any], *, read_only: bool = False) -> CourtRunner:
     project = Path(str(arguments.get("project") or default_project)).resolve()
     backend = _backend_from_environment()
     if isinstance(backend, ScriptedBackend):
         gemini = ScriptedBackend("scripted-gemini-canary")
         gemini.provider = "google"
-        return CourtRunner(project, codex_backend=backend, gemini_backend=gemini)
-    return CourtRunner(project, codex_backend=backend)
+        return CourtRunner(project, codex_backend=backend, gemini_backend=gemini, read_only=read_only)
+    return CourtRunner(project, codex_backend=backend, read_only=read_only)
 
 
 def call_tool(name: str, arguments: dict[str, Any], default_project: Path) -> Any:
+    arguments = rpc.checked_args(tool_schemas(), name, arguments)
+    arguments.pop("page_cursor", None)
+    with observability.operation(name), generations.scope(), boundaries.project_scope(default_project, arguments, name) as project:
+        return _dispatch(name, arguments, project)
+
+
+def _dispatch(name: str, arguments: dict[str, Any], default_project: Path) -> Any:
     project = Path(str(arguments.get("project") or default_project)).resolve()
     if name in {"ccg_prepare_code_review", "ccg_run_code_review", "ccg_check_pr_review"}:
         from .code_review import prepare, run_review, gate
@@ -214,16 +194,16 @@ def call_tool(name: str, arguments: dict[str, Any], default_project: Path) -> An
     if name == "ccg_initialize_project":
         return initialize_project(project, bool(arguments.get("overwrite", False)))
     if name == "ccg_status":
-        return _runner(default_project, arguments).status()
+        return _runner(default_project, arguments, read_only=True).status()
     if name == "ccg_memory_integrity_status":
         query = arguments.get("query", "current memory integrity and review gates")
         if not isinstance(query, str) or not query.strip():
             raise RpcError(-32602, "invalid_params", {"missing": "query"})
-        return _runner(default_project, arguments).integrity_status(query)
+        return _runner(default_project, arguments, read_only=True).integrity_status(query)
     if name == "ccg_memory_integrity_selftest":
         return CourtRunner.integrity_selftest()
     if name == "ccg_mcp36_canary_status":
-        return _runner(default_project, arguments).canary_status()
+        return _runner(default_project, arguments, read_only=True).canary_status()
     if name == "ccg_mcp36_canary_enable":
         return _runner(default_project, arguments).enable_canary(
             int(arguments.get("max_cases", 5)),
@@ -290,28 +270,15 @@ def call_tool(name: str, arguments: dict[str, Any], default_project: Path) -> An
     raise RpcError(-32601, "unknown_tool", {"name": name})
 
 
-def _tool_result(value: Any) -> dict[str, Any]:
-    clean = sanitize_json_value(value)
-    return {
-        "content": [{"type": "text", "text": dumps(clean)}],
-        "structuredContent": clean if isinstance(clean, dict) else {"value": clean},
-        "isError": False,
-    }
-
-
 def handle_request(request: Any, default_project: Path) -> dict[str, Any] | None:
-    if not isinstance(request, dict):
-        raise RpcError(-32600, "invalid_request")
-    request_id = request.get("id")
-    method = request.get("method")
-    params = request.get("params") or {}
-    if not isinstance(method, str) or not isinstance(params, dict):
-        raise RpcError(-32600, "invalid_request")
+    if not rpc.check(request):
+        return None
+    request_id, method, params = request["id"], request["method"], request.get("params", {})
     if method == "initialize":
         result: Any = {
-            "protocolVersion": params.get("protocolVersion") or "2024-11-05",
+            "protocolVersion": rpc.negotiate(params),
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "dev.ithz/ccg-ithz-mcp", "title": "CCG & ITHZ Court", "version": VERSION},
+            "serverInfo": {"name": "dev.ithz/ccg-ithz-mcp", "title": "CCG & ITHZ Court", "version": VERSION, "_meta": {"ithz": {"build": BUILD_ID}}},
             "instructions": (
                 "Use ccg_run_case before consequential actions. For end-of-task review, first call the write-enabled "
                 "ITHZ ithz_archive_auto_checkpoint tool, create a checkpoint-bound ccg_final_review_manifest_v2 with "
@@ -332,47 +299,32 @@ def handle_request(request: Any, default_project: Path) -> dict[str, Any] | None
                 "private organizational profiles are intentionally not bundled in this public core."
             ),
         }
-    elif method == "tools/list":
-        result = {"tools": tool_schemas()}
-    elif method == "tools/call":
-        name = params.get("name")
-        arguments = params.get("arguments") or {}
-        if not isinstance(name, str) or not isinstance(arguments, dict):
-            raise RpcError(-32602, "invalid_params")
-        result = _tool_result(call_tool(name, arguments, default_project))
-    else:
-        result = call_tool(method, params, default_project)
-    if "id" not in request:
-        return None
-    return _result(request_id, result)
+        return contracts.envelope(request_id, result, MAX_RESPONSE_BYTES)
+    if method == "ping":
+        return contracts.envelope(request_id, {}, MAX_RESPONSE_BYTES)
+    if method == "tools/list":
+        if params.get("cursor"):
+            raise RpcError(-32602, "invalid_cursor")
+        return contracts.envelope(request_id, {"tools": tool_schemas()}, rpc.MAX_LIST_BYTES)
+    direct = method != "tools/call"
+    name, args = (method, params) if direct else (params.get("name"), params.get("arguments", {}))
+    if not isinstance(name, str) or not isinstance(args, dict):
+        raise RpcError(-32602, "invalid_params")
+    if not any(row["name"] == name for row in tool_schemas()):
+        raise RpcError(-32601, "unknown_method")
+    return contracts.execute(request_id, name, args, lambda: call_tool(name, args, default_project),
+                             MAX_RESPONSE_BYTES, direct=direct, channel="ccg_mcp")
 
 
-def handle_line(line: str, default_project: Path) -> dict[str, Any] | None:
-    try:
-        request = json.loads(line)
-    except json.JSONDecodeError as exc:
-        return _error(None, -32700, "parse_error", {"detail": str(exc)})
-    request_id = request.get("id") if isinstance(request, dict) else None
-    try:
-        return handle_request(request, default_project)
-    except RpcError as exc:
-        return _error(request_id, exc.code, exc.message, exc.data) if isinstance(request, dict) and "id" in request else None
-    except Exception as exc:
-        return _error(request_id, -32603, "internal_error", {"type": type(exc).__name__, "detail": str(exc)}) if isinstance(request, dict) and "id" in request else None
+def handle_line(line: str | bytes, default_project: Path):
+    return rpc.handle_line(line, handle_request, default_project)
 
 
 def serve_stdio(default_project: Path, stdin: Any = sys.stdin, stdout: Any = sys.stdout) -> None:
-    for line in stdin:
+    for line in rpc.frames(stdin):
         response = handle_line(line, default_project)
         if response is not None:
-            encoded = dumps(response) + "\n"
-            buffer = getattr(stdout, "buffer", None)
-            if buffer is not None:
-                buffer.write(encoded.encode("utf-8"))
-                buffer.flush()
-            else:
-                stdout.write(encoded)
-                stdout.flush()
+            rpc.write(stdout, response)
 
 
 def mcp_status(default_project: Path) -> dict[str, Any]:

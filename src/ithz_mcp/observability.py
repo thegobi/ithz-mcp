@@ -3,7 +3,12 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import hashlib
+import json
+import os
+import re
 import time
+from pathlib import Path
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -20,13 +25,19 @@ def current() -> dict[str, Any] | None:
 
 
 @contextlib.contextmanager
-def operation(tool: str, transport: str = "library", request_id: str | None = None):
+def operation(tool: str, transport: str = "library", request_id: str | int | None = None):
     existing = current()
     if existing is not None:
         yield existing
         return
     from . import VERSION, BUILD_ID
-    info = {"schema": "ithz.operation.v1", "request_id": request_id or uuid.uuid4().hex,
+    agent = os.environ.get("ITHZ_AGENT_ID")
+    client = json.dumps(request_id).encode() if request_id is not None else None
+    info = {"schema": "ithz.operation.v1", "request_id": uuid.uuid4().hex,
+            "rpc_id_hash": hashlib.sha256(client).hexdigest() if client else None,
+            "agent_hash": hashlib.sha256(agent.encode()).hexdigest() if agent else None,
+            "agent_source": "host_label" if agent else "unavailable",
+            "usage": None,
             "tool": tool, "transport": transport, "start_utc": now(),
             "version": VERSION, "build": BUILD_ID, "phases_ms": {}, "attempt": 1}
     token = _current.set(info)
@@ -38,7 +49,9 @@ def operation(tool: str, transport: str = "library", request_id: str | None = No
         raise
     finally:
         info.update(end_utc=now(), elapsed_ms=round((time.perf_counter()-start)*1000, 3))
+        info.setdefault("status", "complete")
         _current.reset(token)
+        export(info)
 
 
 @contextlib.contextmanager
@@ -58,3 +71,43 @@ def phase(name: str):
 def measure(name: str):
     """Measure inclusive spans. Nested spans must not be added together."""
     return phase(name)
+
+_FIELDS = frozenset((
+    "schema request_id rpc_id_hash operation_id_hash agent_hash agent_source tool transport "
+    "start_utc end_utc elapsed_ms version build attempt generation_before generation_after "
+    "cache commit_id status error_type response_bytes usage source_ids source_ids_count"
+).split())
+
+
+def receipt(info: dict[str, Any]) -> dict[str, Any]:
+    """The embedded receipt ends before framing. Final wire accounting is exported separately."""
+    public = {k: v for k, v in info.items() if k in _FIELDS}
+    if not re.fullmatch(r"(ithz_|ccg_)[a-z0-9_]{1,90}", public.get("tool", "")):
+        public["tool"] = "unrecognized"
+    public["phases_ms"] = dict(info.get("phases_ms", {}))
+    return public
+
+
+def sources(ids):
+    info = current()
+    if info is not None:
+        ids = sorted({v for v in ids if isinstance(v, str) and re.fullmatch(r"[a-z]{2,8}_[0-9]{6,12}", v)})
+        info.update(source_ids=ids[:64], source_ids_count=len(ids))
+
+
+def export(info):
+    # Host-supplied, pre-created, outside data roots. One exclusive file per
+    # request. Logging failure may not change the result of a confirmed write.
+    folder = os.environ.get("ITHZ_METRICS_DIR")
+    if not folder or not Path(folder).is_absolute():
+        return
+    try:
+        base = Path(folder)
+        if base.resolve(strict=True) != base:
+            return
+        path = base / (info["request_id"] + ".json")
+        fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as file:
+            file.write((json.dumps(receipt(info), sort_keys=True) + "\n").encode())
+    except (OSError, ValueError, UnicodeError):
+        return

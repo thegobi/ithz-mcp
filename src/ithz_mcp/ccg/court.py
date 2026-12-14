@@ -136,9 +136,11 @@ def initialize_project(project: Path, overwrite: bool = False) -> dict[str, Any]
     }
 
 
-def load_constitution(project: Path) -> dict[str, Any]:
+def load_constitution(project: Path, *, read_only: bool = False) -> dict[str, Any]:
     path = project.resolve() / ".ccg" / "constitution.json"
     if not path.exists():
+        if read_only:
+            return default_constitution()
         initialize_project(project)
     value = json.loads(path.read_text(encoding="utf-8"))
     if value.get("schema") != "ccg_constitution_v1":
@@ -566,10 +568,14 @@ class CourtRunner:
         grok_backend: Any | None = None,
         gemini_backend: Any | None = None,
         daybreak_backend: Any | None = None,
+        *,
+        read_only: bool = False,
     ) -> None:
         self.project = project.resolve()
-        initialize_project(self.project)
-        self.constitution = load_constitution(self.project)
+        self.read_only = read_only
+        if not read_only:
+            initialize_project(self.project)
+        self.constitution = load_constitution(self.project, read_only=read_only)
         self.ledger = EvidenceLedger(self.project)
         self.broker = CapabilityBroker(self.project, self.ledger)
         preferences = effective_preferences()
@@ -638,7 +644,7 @@ class CourtRunner:
         try:
             if (self.project / "project.ithz").exists():
                 return native_archive_current_projection(self.project, query, 4)
-            source = build_context_pack(self.project, query, 12000)
+            source = build_context_pack(self.project, query, 12000, read_only=self.read_only)
             source_kind = "ithz_sidecar_v32"
             focus = focus_context_pack_from_source(source, query, 3500, 12000)
             focus_text = str(focus.get("text", ""))[:12000]

@@ -1846,12 +1846,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8", errors="replace")
+            stream.reconfigure(encoding="utf-8", errors="strict")
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
         return args.func(args)
     except Exception as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {exc}".encode("utf-8", "backslashreplace").decode("utf-8"), file=sys.stderr)
         return 1
 

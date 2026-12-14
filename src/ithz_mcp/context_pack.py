@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from .context_index import load_or_build_index, search_context
+from .context_index import load_index_readonly, load_or_build_index, search_index
 from .hashing import sha256_text, stable_json_hash
 from .scoring import classify_text, score_unit, section_for_unit
 
@@ -71,9 +71,9 @@ def _merge_units(results: list[dict[str, Any]], index: dict[str, Any], query: st
     return merged[:80]
 
 
-def build_context_pack(project: Path, query: str, max_bytes: int = 20000) -> dict[str, Any]:
-    index = load_or_build_index(project)
-    results = _merge_units(search_context(project, query, limit=50), index, query)
+def build_context_pack(project: Path, query: str, max_bytes: int = 20000, *, read_only: bool = False) -> dict[str, Any]:
+    index = load_index_readonly(project) if read_only else load_or_build_index(project)
+    results = _merge_units(search_index(index, query, limit=50), index, query)
     selected_paths = sorted({r["path"] for r in results})
     semantic = {
         "query": query,

@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from ithz_mcp import development_workflow as wf
 from ithz_mcp.cli import main
@@ -22,6 +23,9 @@ class DevelopmentWorkflowTests(unittest.TestCase):
         self.root = self.base / "checkout"
         self.root.mkdir()
         self.store = self.base / "runtime"
+        allowed = patch.dict("os.environ", {"ITHZ_WORKFLOW_STORES": str(self.store)})
+        allowed.start()
+        self.addCleanup(allowed.stop)
         self.git("init", "-q")
         self.git("config", "user.name", "Workflow Fixture")
         self.git("config", "user.email", "workflow@example.invalid")

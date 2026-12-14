@@ -1690,7 +1690,9 @@ def run_mcp22_auto_checkpoint() -> bool:
                 },
             },
         }
+        before_bad = sha256_file(project_archive_path(project))
         surrogate_resp = handle_line(json.dumps(surrogate_req), project, "native-archive", "write-enabled")
+        surrogate_unchanged = before_bad == sha256_file(project_archive_path(project))
         surrogate_result = surrogate_resp.get("result", {}) if isinstance(surrogate_resp, dict) else {}
         surrogate_content = surrogate_result.get("content", [{}])[0].get("text", "") if isinstance(surrogate_result, dict) else ""
         surrogate_structured = surrogate_result.get("structuredContent", {}) if isinstance(surrogate_result, dict) else {}
@@ -1736,9 +1738,14 @@ def run_mcp22_auto_checkpoint() -> bool:
             timeout=120,
             check=False,
         )
-        stdio_text = stdio.stdout.decode("utf-8", errors="replace").strip()
+        stdio_text = stdio.stdout.decode("utf-8", errors="strict").strip()
         stdio_resp = json.loads(stdio_text.splitlines()[-1]) if stdio_text else {}
-        stdio_structured = stdio_resp.get("result", {}).get("structuredContent", {}) if isinstance(stdio_resp, dict) else {}
+        stdio_unchanged = before_bad == sha256_file(project_archive_path(project))
+        valid_checkpoint = json.loads(json.dumps(surrogate_req))
+        valid_checkpoint["params"]["arguments"]["summary_text"] = "Valid checkpoint Θ – číselný dôkaz"
+        valid_resp = handle_line(json.dumps(valid_checkpoint), project, "native-archive", "write-enabled")
+        valid_structured = valid_resp["result"]["structuredContent"]
+        valid_content = valid_resp["result"]["content"][0]["text"]
         async_req = {
             "jsonrpc": "2.0",
             "id": "async_checkpoint",
@@ -1777,12 +1784,12 @@ def run_mcp22_auto_checkpoint() -> bool:
             {"test": "write_exposes_auto_checkpoint", "passed": "ithz_archive_auto_checkpoint" in write_tools, "value": ",".join(sorted(write_tools))},
             {"test": "readonly_call_blocked", "passed": isinstance(readonly_resp, dict) and "error" in readonly_resp, "value": readonly_resp.get("error", {}).get("message") if isinstance(readonly_resp, dict) else ""},
             {"test": "write_call_finalized", "passed": isinstance(write_resp, dict) and write_resp.get("result", {}).get("finalized") is True, "value": write_resp.get("result", {}).get("checkpoint_hash") if isinstance(write_resp, dict) else ""},
-            {"test": "tools_call_surrogate_checkpoint_finalized", "passed": surrogate_structured.get("finalized") is True, "value": surrogate_structured.get("checkpoint_hash", "")},
+            {"test": "tools_call_surrogate_checkpoint_rejected", "passed": surrogate_unchanged and not surrogate_structured and surrogate_resp.get("error", {}).get("code") == -32700, "value": surrogate_unchanged},
             {"test": "tools_call_surrogate_response_utf8_safe", "passed": surrogate_utf8_ok and "\udcff" not in surrogate_content, "value": surrogate_content[:120]},
-            {"test": "tools_call_structured_content_compact", "passed": isinstance(surrogate_structured, dict) and "events" not in surrogate_structured and "update" in surrogate_structured, "value": ",".join(sorted(surrogate_structured.keys()))},
-            {"test": "tools_call_text_content_compact", "passed": len(surrogate_content) < 2000 and '"events"' not in surrogate_content and '"paths"' not in surrogate_content, "value": len(surrogate_content)},
-            {"test": "surrogate_checkpoint_searchable", "passed": len(surrogate_search["rows"]) > 0, "value": len(surrogate_search["rows"])},
-            {"test": "stdio_surrogate_checkpoint_utf8_framed", "passed": stdio.returncode == 0 and stdio_structured.get("finalized") is True and len(stdio_search["rows"]) > 0, "value": f"rc={stdio.returncode};stderr={stdio.stderr.decode('utf-8', errors='replace')[:120]}"},
+            {"test": "tools_call_structured_content_compact", "passed": valid_structured.get("finalized") is True and "events" not in valid_structured["append"] and "update" in valid_structured["append"], "value": valid_structured.get("checkpoint_hash")},
+            {"test": "tools_call_text_content_compact", "passed": len(valid_content) < 2000 and '"events"' not in valid_content and '"paths"' not in valid_content, "value": len(valid_content)},
+            {"test": "valid_checkpoint_searchable", "passed": len(surrogate_search["rows"]) > 0, "value": len(surrogate_search["rows"])},
+            {"test": "stdio_surrogate_checkpoint_utf8_framed", "passed": stdio.returncode == 0 and stdio_unchanged and stdio_resp.get("error", {}).get("code") == -32700, "value": stdio_unchanged},
             {"test": "async_checkpoint_queued_response_fast", "passed": async_structured.get("queued") is True and async_structured.get("finalized") is False, "value": async_structured.get("queue_reason", "")},
             {"test": "async_checkpoint_worker_completed", "passed": async_completed and len(async_search["rows"]) > 0, "value": async_structured.get("job_log", "")},
             {"test": "auto_checkpoint_searchable", "passed": len(search["rows"]) > 0, "value": len(search["rows"])},

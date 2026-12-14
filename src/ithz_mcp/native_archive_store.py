@@ -310,7 +310,8 @@ def _discover_child_zone_roots(project: Path) -> list[Path]:
 
 
 def _zone_path_list(paths: list[Path]) -> list[str]:
-    return [str((p / ARCHIVE_NAME).resolve()) for p in paths]
+    from .boundaries import visible
+    return [str((p / ARCHIVE_NAME).resolve()) for p in paths if visible(p)]
 
 
 def resolve_memory_zone(project: Path, memory_zone: str = "nearest", memory_zone_path: str | None = None) -> MemoryZone:
@@ -339,6 +340,8 @@ def resolve_memory_zone(project: Path, memory_zone: str = "nearest", memory_zone
     else:
         raise ValueError("memory_zone must be nearest, current, or parent")
     active_root = active_root.resolve()
+    from .boundaries import admit_zone
+    admit_zone(active_root)
     archive = active_root / ARCHIVE_NAME
     return MemoryZone(
         requested_project=str(requested),
@@ -1484,7 +1487,12 @@ def archive_zone_status(project: Path, native_exe: str | None = None, memory_zon
     exe = locate_native_ithz(native_exe)
     linked = _linked_zones_document(active_root, str(exe))
     events = _load_archive_jsonl_optional(active_root, "zones/cross_zone_events.jsonl", str(exe))
-    status["linked_zones"] = linked.get("zones", [])
+    from .boundaries import visible
+    zones = linked.get("zones", [])
+    status["linked_zones"] = [z for z in zones if z.get("root") and visible(z["root"])]
+    status["restricted_links"] = len(zones) - len(status["linked_zones"])
+    if status["restricted_links"]:
+        status["complete"] = False
     status["linked_zone_hash"] = linked.get("linked_zone_hash")
     status["cross_zone_event_count"] = len(events)
     return status
@@ -3285,6 +3293,7 @@ def native_archive_record_prompt_response(
     memory_zone: str = "nearest",
     memory_zone_path: str | None = None,
 ) -> dict[str, Any]:
+    history.strict_value([task, mode])
     if mode == "off":
         return {"recorded": False, "mode": mode, "reason": "prompt_memory_off"}
     if mode not in {"summary", "full-redacted", "full-local-only"}:
@@ -3292,8 +3301,6 @@ def native_archive_record_prompt_response(
     zone = resolve_memory_zone(project, memory_zone, memory_zone_path)
     project = Path(zone.active_root)
     exe = locate_native_ithz(native_exe)
-    if not project_archive_path(project).exists():
-        build_native_archive(project, str(exe))
     prompt_text = prompt_file.read_text(encoding="utf-8")
     response_text = response_file.read_text(encoding="utf-8")
     task = sanitize_text(task)
@@ -3302,6 +3309,8 @@ def native_archive_record_prompt_response(
     local_only = mode == "full-local-only"
     if local_only and (prompt_redaction["redacted"] or response_redaction["redacted"]):
         raise ValueError("local_only_prompt_memory_secret_like_content_blocked")
+    if not project_archive_path(project).exists():
+        build_native_archive(project, str(exe))
     archive_sha256_before = generations.view(project_archive_path(project), exe).sha
     prompt_log_bytes = b""
     try:

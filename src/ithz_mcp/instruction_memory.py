@@ -148,6 +148,8 @@ def record_durable_instructions(
     memory_zone_path: str | None = None,
     include_git: bool = False,
 ) -> dict[str, Any]:
+    from .history import strict_value
+    strict_value(instructions)
     if not instructions:
         raise ValueError("at_least_one_instruction_required")
     active_zone = resolve_memory_zone(project, memory_zone, memory_zone_path)

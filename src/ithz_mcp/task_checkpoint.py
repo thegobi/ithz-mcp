@@ -203,7 +203,7 @@ def _checkpoint_archive_signal(project: Path, native_exe: str | None = None) -> 
     if not archive.exists():
         return signal
     try:
-        manifest = json.loads(extract_archive_file_bytes(project, "manifest.json", native_exe).decode("utf-8", errors="replace"))
+        manifest = json.loads(extract_archive_file_bytes(project, "manifest.json", native_exe).decode("utf-8"))
         signal["memory_event_count"] = manifest.get("memory_event_count")
     except Exception:
         signal["memory_event_count"] = None

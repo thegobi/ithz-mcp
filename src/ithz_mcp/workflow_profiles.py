@@ -252,6 +252,16 @@ def archive_update_workflow_profile(
 ) -> dict[str, Any]:
     project = project.resolve()
     profile_id = safe_workflow_id(profile_id)
+    from .history import strict_value
+    strict_value([profile_id, owner, note])
+    inputs = {}
+    for value in [*(source_files or []), *([prompt_file] if prompt_file else [])]:
+        path = value if value.is_absolute() else project / value
+        allowed, reason = _source_allowed(path)
+        if allowed:
+            inputs[path] = path.read_text(encoding="utf-8")
+        elif value == prompt_file:
+            raise ValueError(f"prompt_file_not_allowed:{reason}")
     _write_project_bootstrap_if_missing(project, profile_id)
     if not project_archive_path(project).exists():
         build_native_archive(project, native_exe)
@@ -273,7 +283,7 @@ def archive_update_workflow_profile(
         if not allowed:
             source_rows.append({"source": rel, "indexed": False, "reason": reason})
             continue
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = inputs[path]
         try:
             item = _extract_workflow_rules(rel, text)
         except ValueError as exc:
@@ -289,7 +299,7 @@ def archive_update_workflow_profile(
             raise ValueError(f"prompt_file_not_allowed:{reason}")
         prompt_rel = normalize_rel(prompt_path.relative_to(project)) if prompt_path.resolve().is_relative_to(project) else prompt_path.name
         try:
-            item = _extract_workflow_rules(prompt_rel, prompt_path.read_text(encoding="utf-8", errors="replace"))
+            item = _extract_workflow_rules(prompt_rel, inputs[prompt_path])
         except ValueError as exc:
             item = None
             prompt_update = {
@@ -394,7 +404,6 @@ def archive_adopt_project_workflow(
     native_exe: str | None = None,
 ) -> dict[str, Any]:
     project = project.resolve()
-    _write_project_bootstrap_if_missing(project, safe_workflow_id(profile_id))
     sources = discover_markdown_workflow_sources(project) if include_existing_md else []
     result = archive_update_workflow_profile(project, profile_id, owner, prompt_file, sources, "Initial workflow profile adoption.", native_exe, set_default=True)
     return {
