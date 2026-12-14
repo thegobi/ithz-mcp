@@ -332,7 +332,7 @@ def resolve(cat, project, exe, key, cutoff, current, *, historical=False):
             return denied("ambiguous_identifier" if found else "not_found")
         path = "snapshots/" + key + ".json"
         record = store._load_archive_json(project, path, str(exe))
-        body = {k: record[k] for k in ("label", "event_count", "current_index_hash", "memory_synthesis_hash") if k in record}
+        body = {k: record[k] for k in ("label", "event_count", "current_index_hash", "memory_synthesis_hash", "prompt_count") if k in record}
         if (any(record.get(k) != v for k, v in found[0].items()) or
                 record.get("snapshot_hash") != stable_json_hash(body) or
                 not 0 <= record["event_count"] <= len(cat.events)):

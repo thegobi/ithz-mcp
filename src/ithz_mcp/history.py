@@ -125,7 +125,7 @@ def digest_id(oid):
 def validate_manifest(manifest: dict, events: list[dict], raw: bytes) -> dict:
     if manifest.get("schema") != "ithz_mcp_native_archive_v1":
         raise ValueError("unsupported_archive_manifest")
-    if manifest.get("memory_event_count", 0) != len(events):
+    if type(manifest.get("memory_event_count", 0)) is not int or manifest.get("memory_event_count", 0) != len(events):
         raise ValueError("manifest_event_count_invalid")
     if any(e.get("schema") != EVENT_SCHEMA for e in events):
         raise ValueError("unsupported_event_schema")

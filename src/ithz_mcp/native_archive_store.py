@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -308,6 +309,10 @@ def _discover_child_zone_roots(project: Path, *, for_scan: bool = False) -> list
             parts = {part.lower() for part in Path(child_rel).parts}
             if parts.intersection(skip_dir_names):
                 continue
+            info = (root_path / name).lstat()
+            if (not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
+                    or name.casefold().startswith(".ithz-stage-")):
+                continue
             kept_dirs.append(name)
         dirs[:] = kept_dirs
         if rel:
@@ -372,10 +377,12 @@ def project_bootstrap_path(project: Path) -> Path:
 
 def ensure_project_bootstrap(project: Path) -> dict[str, Any]:
     project = project.resolve()
-    path = project_bootstrap_path(project)
+    from .boundaries import checked_path
+    path = checked_path(project_bootstrap_path(project), project)
     created = False
     if not path.exists():
-        path.write_text(PROJECT_BOOTSTRAP, encoding="utf-8", newline="\n")
+        with path.open("x", encoding="utf-8", newline="\n") as out:
+            out.write(PROJECT_BOOTSTRAP)
         created = True
     return {"path": str(path), "created": created}
 
@@ -383,7 +390,8 @@ def ensure_project_bootstrap(project: Path) -> dict[str, Any]:
 def _include_source_file(rel: str, size: int) -> bool:
     if rel in {ARCHIVE_NAME}:
         return False
-    if rel in {ARCHIVE_NAME + ".lock"}:
+    if (rel.casefold().endswith((".ithz.lock", ".ithz.writer", ".ithz"))
+            or any(part.casefold().startswith(".ithz-stage-") for part in rel.split("/"))):
         return False
     if rel.startswith((".git/", ".ithz-install/", ".ithz-context/", ".ithz_mcp/", ".antigravity/", ".claude/", ".cursor/", ".mempalace-capture/", ".mempalace-pilot/", ".mempalace-seed/", "tmp/")):
         return False
@@ -507,7 +515,8 @@ def _fast_scan_text_guess(path: Path, size: int) -> tuple[bool, bool, int, str, 
     if ext in ARCHIVE_BINARY_EXTS:
         return False, True, 0, "binary_default_ignore", ""
     try:
-        sample = path.read_bytes()[:8192]
+        with path.open("rb") as stream:
+            sample = stream.read(8192)
     except OSError:
         return False, True, 0, "read_error", ""
     sample_hash = hashlib.sha256(sample).hexdigest()
@@ -540,10 +549,18 @@ def _iter_project_files_pruned(project: Path) -> list[Path]:
             rel = normalize_rel((root_path / name).relative_to(project))
             if name.lower() in IGNORED_DIRS or ignore_reason(rel + "/", 0):
                 continue
+            info = (root_path / name).lstat()
+            if (not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
+                    or name.casefold().startswith(".ithz-stage-")):
+                continue
             kept_dirs.append(name)
         dirs[:] = kept_dirs
         for name in sorted(names, key=str.lower):
-            files.append(root_path / name)
+            file = root_path / name
+            info = file.lstat()
+            if (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                    and not getattr(info, "st_file_attributes", 0) & 0x400):
+                files.append(file)
     return files
 
 
@@ -605,15 +622,18 @@ def _copy_source_snapshot(project: Path, dataset: Path, scan: dict[str, Any]) ->
     for entry in sorted(scan.get("files", []), key=lambda f: f["path"]):
         rel = entry["path"]
         path = project / rel
-        if not path.exists() or not path.is_file():
-            continue
+        from .boundaries import checked_path
+        checked_path(path, project)
         size = path.stat().st_size
-        if not _include_source_file(rel, size):
-            continue
+        if size != entry["size"] or not _include_source_file(rel, size):
+            raise GenerationConflict("source_snapshot_changed")
         dst = source_root / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(path, dst)
-        rows.append({"path": rel, "size": size, "sha256": sha256_file(path)})
+        shutil.copyfile(path, dst)
+        digest = sha256_file(dst)
+        if dst.stat().st_size != size or sha256_file(path) != digest:
+            raise GenerationConflict("source_snapshot_changed")
+        rows.append({"path": rel, "size": size, "sha256": digest})
     return rows
 
 
@@ -1033,6 +1053,7 @@ def _prepare_dataset(
         "source_file_count": len(source_rows),
         "source_bytes": sum(int(r["size"]) for r in source_rows),
         "source_snapshot_included": bool(include_source_snapshot),
+        **({"source_snapshot_inventory_v1": source_rows} if include_source_snapshot else {}),
         "scan_hash": scan["scan_hash"],
         "index_hash": index["index_hash"],
         "source_search_index_hash": source_search_index["source_search_index_hash"],
@@ -1386,7 +1407,7 @@ def update_archive_files_bytes(project: Path, updates: dict[str, bytes], native_
             raise GenerationConflict("archive changed since snapshot")
         with timed_phase("expected_inventory"):
             inventory = pinned.inventory()
-            updates = verification.prepare_update(inventory, updates, before)
+            updates = verification.prepare_update(inventory, updates, before, project=project)
             expected_data = generations.dataset_hash(inventory)
         total = sum(len(data) for data in updates.values())
         if _repack or (total >= DEFAULT_NATIVE_UPDATE_DIRECT_REPACK_BYTES and not generations.bulk_supported(exe)):
@@ -2227,17 +2248,17 @@ def _validate_append_only_events(events: list[dict[str, Any]]) -> list[str]:
             continue
         semantic_hash = event.get("semantic_event_hash")
         if event_id in seen:
-            errors.append(f"duplicate_event_id_conflict:{event_id}")
+            errors.append(f"duplicate_event_id_conflict:position_{position}")
         if "schema" in event:
-            errors.extend(f"{reason}:{event_id}" for reason in history.event_errors(event, position, seen))
+            errors.extend(f"{reason}:position_{position}" for reason in history.event_errors(event, position, seen))
         seen[event_id] = str(semantic_hash)
         text = event.get("text")
         if isinstance(text, str) and redaction_block_reason(text):
-            errors.append(f"secret_like_event_text:{event_id}")
+            errors.append(f"secret_like_event_text:position_{position}")
         try:
             _typed_memory_envelope(event, by_id)
         except ValueError as exc:
-            errors.append(f"{exc}:{event_id}")
+            errors.append(f"{exc}:position_{position}")
     return errors
 
 
@@ -2563,6 +2584,14 @@ def archive_append_events(
         event_count_before = len(events)
         appended = _prepare_appends(event_specs, events, git)
         prompt_rows = _load_archive_jsonl_optional(active_root, PROMPT_LOG_PATH, str(exe))
+        if extra_updates and WORKFLOW_PROMPT_LOG_PATH in extra_updates:
+            original = _load_archive_jsonl_optional(active_root, WORKFLOW_PROMPT_LOG_PATH, str(exe))
+            workflow = history.rows(extra_updates[WORKFLOW_PROMPT_LOG_PATH])
+            if workflow[:len(original)] != original:
+                raise ValueError("workflow_log_prefix_mismatch")
+            extra_updates = dict(extra_updates)
+            raw = pinned.inventory().get(WORKFLOW_PROMPT_LOG_PATH, b"")
+            extra_updates[WORKFLOW_PROMPT_LOG_PATH] = history.append_bytes(raw, _jsonl_bytes(workflow[len(original):]))
         if extra_updates and PROMPT_LOG_PATH in extra_updates:
             proposed = history.rows(extra_updates[PROMPT_LOG_PATH])
             if proposed[:len(prompt_rows)] != prompt_rows:
@@ -2885,10 +2914,11 @@ def archive_create_snapshot(
         "memory_synthesis_hash": synthesis["memory_synthesis_hash"],
         "counts_by_kind": index["counts_by_kind"],
         "latest_by_kind": index["latest_by_kind"],
-        "snapshot_hash": stable_json_hash({"event_count": len(events), "current_index_hash": index["current_index_hash"], "memory_synthesis_hash": synthesis["memory_synthesis_hash"], "label": label}),
+        "prompt_count": len(prompt_rows),
+        "snapshot_hash": stable_json_hash({"event_count": len(events), "current_index_hash": index["current_index_hash"], "memory_synthesis_hash": synthesis["memory_synthesis_hash"], "label": label, "prompt_count": len(prompt_rows)}),
     }
     snapshots = list(snapshot_index.get("snapshots", []))
-    snapshots.append({k: snapshot[k] for k in ("snapshot_id", "label", "event_count", "current_index_hash", "memory_synthesis_hash", "snapshot_hash")})
+    snapshots.append({k: snapshot[k] for k in ("snapshot_id", "label", "event_count", "current_index_hash", "memory_synthesis_hash", "snapshot_hash", "prompt_count")})
     snapshot_index["snapshots"] = snapshots
     snapshot_index["snapshot_index_hash"] = stable_json_hash({"snapshots": snapshots})
     manifest = _load_archive_json(active_root, "manifest.json", str(exe))

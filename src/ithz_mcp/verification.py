@@ -1,6 +1,8 @@
 """V1 integrity is separate from signed authority. No signing keys are discovered here."""
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import hashlib
 import re
 from collections import Counter
@@ -53,48 +55,99 @@ def local_status(files):
     return "local_consistency_only"
 
 
-def prepare_update(files, changes, before):
+_export = contextvars.ContextVar("ithz_private_export", default=None)
+
+
+@contextlib.contextmanager
+def separate_export(project, prompts, output, original):
+    """Only for a detached merge destination. Never filter a live prefix in place."""
+    if Path(output).resolve() == Path(original).resolve():
+        raise ValueError("private_prompts_require_separate_export")
+    token = _export.set((Path(project).resolve(), sha256_bytes(prompts)))
+    try:
+        yield
+    finally:
+        _export.reset(token)
+
+
+def _events(files, prior, proposed, changes):
+    from . import native_archive_store as store
+    raw = files[store.EVENT_LOG_PATH]
+    new = changes.get(store.EVENT_LOG_PATH, raw)
+    if not new.startswith(raw):
+        raise ValueError("historical_event_bytes_would_change")
+    events = history.rows(new)
+    if raw == new:
+        history.validate_manifest(prior, events, raw)
+        if any(proposed.get(k) != prior.get(k) for k in (history.CHAIN, "history_sha256")):
+            raise ValueError("historical_receipts_would_change")
+    else:
+        if MANIFEST not in changes:
+            raise ValueError("event_history_requires_manifest")
+        past = history.rows(raw)
+        history.validate_manifest(prior, past, raw)
+        old = prior.get(history.CHAIN, [])
+        receipts = proposed.get(history.CHAIN, [])
+        if (events[:len(past)] != past or not isinstance(receipts, list) or len(receipts) <= len(old)
+                or receipts[:len(old)] != old or not isinstance(receipts[len(old)], dict)
+                or receipts[len(old)].get("first") != len(past) + 1):
+            raise ValueError("historical_receipts_would_change")
+    history.validate_manifest(proposed, events, new)
+    if store._validate_append_only_events(events):
+        raise ValueError("invalid_event_history")
+    return events
+
+
+def prepare_update(files, changes, before, *, project=None):
     """No implicit rewrite of event history, even when updating projections."""
     from . import native_archive_store as store
     local_status(files)
     prior = history.loads(files[MANIFEST])
     proposed = history.loads(changes.get(MANIFEST, files[MANIFEST]))
-    event_data = changes.get(store.EVENT_LOG_PATH)
-    if event_data is not None:
-        if not event_data.startswith(files[store.EVENT_LOG_PATH]):
-            raise ValueError("historical_event_bytes_would_change")
-        if event_data != files[store.EVENT_LOG_PATH]:
-            if MANIFEST not in changes:
-                raise ValueError("event_history_requires_manifest")
-            old = prior.get(history.CHAIN, [])
-            if proposed.get(history.CHAIN, [])[:len(old)] != old:
-                raise ValueError("historical_receipts_would_change")
-            events = history.rows(event_data)
-            history.validate_manifest(proposed, events, event_data)
-            if store._validate_append_only_events(events):
-                raise ValueError("invalid_event_history")
-    export = bool(proposed.get("merge_driver") != prior.get("merge_driver")
-                  and proposed.get("merge_driver", {}).get("private_local_only_skipped"))
+    events = _events(files, prior, proposed, changes)
+    prior_merges = prior.get("merge_sources_v1", {})
+    if not isinstance(prior_merges, dict) or any(
+            proposed.get("merge_sources_v1", {}).get(k) != v for k, v in prior_merges.items()):
+        raise ValueError("historical_merge_receipts_would_change")
+    export = (project is not None and store.PROMPT_LOG_PATH in changes
+              and _export.get() == (Path(project).resolve(), sha256_bytes(changes[store.PROMPT_LOG_PATH])))
+    fixed = {"index.json", "scan.json", "context_units.jsonl", store.SOURCE_SEARCH_INDEX_PATH, "project.md"}
+    for key in ("source_snapshot_inventory_v1", "source_file_count", "source_bytes", "source_snapshot_included",
+                "context_units_storage_mode", "index_mode", "index_hash", "project_semantic_hash", "scan_hash"):
+        if prior.get(key) != proposed.get(key):
+            raise ValueError("source_snapshot_metadata_changed")
     for name, old in files.items():
         if name not in changes:
             continue
-        if name.startswith(("context-commits/ctx_", "snapshots/snapshot_")) and name != store.SNAPSHOT_INDEX_PATH:
+        if name in fixed or name.startswith("source/") or (
+                name.startswith(("context-commits/ctx_", "snapshots/snapshot_")) and name != store.SNAPSHOT_INDEX_PATH):
             if changes[name] != old:
                 raise ValueError("immutable_history_entry_changed")
         if ((name.startswith("instructions/") and name.endswith(".jsonl"))
-                or name == "zones/cross_zone_events.jsonl" or (name == store.PROMPT_LOG_PATH and not export)):
+                or name in {"zones/cross_zone_events.jsonl", store.WORKFLOW_PROMPT_LOG_PATH}
+                or (name == store.PROMPT_LOG_PATH and not export)):
             if not changes[name].startswith(old):
                 raise ValueError("historical_log_bytes_would_change")
+    if any(n.startswith("source/") and n not in files for n in changes):
+        raise ValueError("immutable_source_inventory")
+    _workflow(files, prior, events[:prior.get("memory_event_count", 0)])
     files.update(changes)
+    _workflow(files, proposed, events)
+    _snapshots(files, proposed, events, False)
+    _prompts(history.rows(files[store.PROMPT_LOG_PATH]), proposed)
+    _zones(files)
     files[MANIFEST] = stamp(files, before)
     return {**changes, MANIFEST: files[MANIFEST]}
 
 
-def _workflow(files, doc):
+def _workflow(files, doc, events):
     from . import native_archive_store as s
     from .workflow_profiles import workflow_profile_path, _profile_index, safe_workflow_id
     paths = {k for k in files if k.startswith("workflows/profiles/")}
+    rows = history.rows(files.get(s.WORKFLOW_PROMPT_LOG_PATH, b""))
     if not paths and s.WORKFLOW_INDEX_PATH not in files:
+        if rows:
+            raise ValueError("orphaned_workflow_prompts")
         if doc.get("workflow_index_hash") or doc.get("workflow_profile_count"):
             raise ValueError("missing_workflow_index")
         return
@@ -113,7 +166,45 @@ def _workflow(files, doc):
             or doc.get("workflow_index_hash", index["workflow_index_hash"]) != index["workflow_index_hash"]
             or doc.get("workflow_default_profile", default) != default):
         raise ValueError("workflow_index_mismatch")
-    history.rows(files.get(s.WORKFLOW_PROMPT_LOG_PATH, b""))
+    versions, commitments, high = {}, {}, Counter()
+    for event in events:
+        if event.get("source") != "workflow_profile":
+            continue
+        data = event.get("metadata") or {}
+        if not {"profile_id", "revision", "profile_hash"} <= set(data):
+            continue
+        key = (data["profile_id"], data["revision"])
+        if key in versions and versions[key] != data["profile_hash"]:
+            raise ValueError("ambiguous_workflow_revision")
+        if type(data["revision"]) is not int:
+            raise ValueError("invalid_workflow_revision")
+        versions[key] = data["profile_hash"]
+        high[key[0]] = max(high[key[0]], key[1])
+        if "workflow_prompt_hash" in data and data["workflow_prompt_hash"] is not None:
+            commitments[key] = data["workflow_prompt_hash"]
+    latest, counts = Counter(), Counter()
+    for row in rows:
+        pid, rev = row["profile_id"], row["revision"]
+        if (pid not in profiles or type(rev) is not int or not latest[pid] < rev <= profiles[pid]["revision"] or
+                row.get("workflow_prompt_hash") != stable_json_hash({k: v for k, v in row.items()
+                                                                     if k != "workflow_prompt_hash"}) or
+                (pid, rev) not in versions or row.get("previous_profile_hash") != versions.get((pid, rev - 1))):
+            raise ValueError("workflow_prompt_integrity")
+        digest = commitments.pop((pid, rev), row["workflow_prompt_hash"])
+        if digest != row["workflow_prompt_hash"]:
+            raise ValueError("workflow_prompt_binding")
+        latest[pid] = rev
+        counts[pid] += 1
+    if commitments:
+        raise ValueError("workflow_prompt_missing")
+    for pid, row in profiles.items():
+        rev = row["revision"]
+        if (type(rev) is not int or not 1 <= rev <= len(events) or high[pid] != rev or
+                type(row["prompt_update_count"]) is not int or row["prompt_update_count"] != counts[pid] or
+                row["profile_hash"] != versions.get((pid, rev)) or
+                row.get("previous_profile_hash") != versions.get((pid, rev - 1)) or
+                any((pid, n) not in versions for n in range(1, rev + 1))):
+            raise ValueError("workflow_profile_revision_mismatch")
 
 
 def _zones(files):
@@ -141,7 +232,7 @@ def _legacy_prefix(events):
     return stable_json_hash({"schema": "ithz_mcp_current_index_v1", "events": rows})
 
 
-def _snapshots(files, doc, events, deep):
+def _snapshots(files, doc, events, deep, *, counters=None, warnings=None):
     from . import native_archive_store as s
     index = history.loads(files[s.SNAPSHOT_INDEX_PATH]) if s.SNAPSHOT_INDEX_PATH in files else {}
     snaps = index.get("snapshots", [])
@@ -152,6 +243,7 @@ def _snapshots(files, doc, events, deep):
     paths = {k for k in files if k.startswith("snapshots/")} - {s.SNAPSHOT_INDEX_PATH}
     last, counts, latest = 0, Counter(), {}
     verified = 0
+    prompts, prompt_floor, syntheses = history.rows(files[s.PROMPT_LOG_PATH]), 0, 0
     for pos, summary in enumerate(snaps, 1):
         sid = f"snapshot_{pos:06}"
         path = "snapshots/" + sid + ".json"
@@ -161,7 +253,7 @@ def _snapshots(files, doc, events, deep):
         if (summary.get("snapshot_id") != sid or any(row[k] != v for k, v in summary.items()) or
                 type(size) is not int or not last <= size <= len(events)):
             raise ValueError("snapshot_order_mismatch")
-        keys = ("label", "event_count", "current_index_hash", "memory_synthesis_hash")
+        keys = ("label", "event_count", "current_index_hash", "memory_synthesis_hash", "prompt_count")
         if row.get("snapshot_hash") != stable_json_hash({k: row[k] for k in keys if k in row}):
             raise ValueError("snapshot_record_digest")
         for ev in events[last:size]:
@@ -169,7 +261,21 @@ def _snapshots(files, doc, events, deep):
             latest[ev["kind"]] = ev["event_id"]
         if row.get("counts_by_kind") != counts or row.get("latest_by_kind") != latest:
             raise ValueError("snapshot_counts_mismatch")
+        n = row.get("prompt_count")
+        if "prompt_count" in row:
+            if type(n) is not int or not prompt_floor <= n <= len(prompts):
+                raise ValueError("invalid_snapshot_prompt_range")
+            prompt_floor = n
         if deep:
+            if "memory_synthesis_hash" in row:
+                if n is None and prompts:
+                    if warnings is not None:
+                        warnings.append("legacy_snapshot_prompt_prefix_unknown")
+                else:
+                    actual = s._derive_memory_synthesis(events[:size], prompts[:n])["memory_synthesis_hash"]
+                    if actual != row["memory_synthesis_hash"]:
+                        raise ValueError("snapshot_synthesis_mismatch")
+                    syntheses += 1
             expected = (_legacy_prefix(events[:size]) if "memory_synthesis_hash" not in row
                         else s._derive_current_index(events[:size])["current_index_hash"])
             if row["current_index_hash"] != expected:
@@ -178,10 +284,13 @@ def _snapshots(files, doc, events, deep):
         last = size
     if paths:
         raise ValueError("snapshot_inventory_mismatch")
+    if counters is not None:
+        counters["snapshot_index_prefixes_verified"] = verified
+        counters["snapshot_syntheses_verified"] = syntheses
     return verified
 
 
-def _sources(files, doc):
+def _sources(files, doc, warnings):
     from . import native_archive_store as s
     idx, scan = history.loads(files["index.json"]), history.loads(files["scan.json"])
     for key in ("index_hash", "scan_hash", "project_semantic_hash"):
@@ -191,18 +300,44 @@ def _sources(files, doc):
         raise ValueError("scan_manifest_mismatch")
     evidence.checked_sources(history.loads(files.get(s.SOURCE_SEARCH_INDEX_PATH, files["index.json"])), doc)
     if doc.get("context_units_storage_mode") == "full":
-        if history.rows(files["context_units.jsonl"]) != idx["units"]:
+        units = idx["units"]
+        if history.rows(files["context_units.jsonl"]) != units:
             raise ValueError("source_unit_mismatch")
+        semantic = [{k: f[k] for k in ("path", "size", "sha256", "extension", "family_guess", "text", "line_count")}
+                    for f in scan["files"]]
+        if (idx["files"] != semantic or stable_json_hash({"files": semantic}) != scan["scan_hash"]
+                or len({f["path"] for f in semantic}) != len(semantic)):
+            raise ValueError("source_scan_digest")
+        if idx["project_semantic_hash"] != stable_json_hash({"scan_hash": idx["scan_hash"],
+                "units": [{k: u[k] for k in ("path", "line", "kind", "text")} for u in units]}):
+            raise ValueError("source_semantic_digest")
+        expected = stable_json_hash({k: idx[k] for k in ("schema", "scan_hash", "files", "units", "project_semantic_hash")})
+        if idx["index_hash"] != expected:
+            raise ValueError("source_index_digest")
+    elif doc.get("context_units_storage_mode") != "compact":
+        raise ValueError("unknown_source_index_mode")
     if doc.get("context_units_storage_mode") == "compact" and files["context_units.jsonl"]:
         raise ValueError("unexpected_source_units")
     sources = {k: v for k, v in files.items() if k.startswith("source/")}
     if (len(sources) != doc.get("source_file_count", 0) or
             sum(map(len, sources.values())) != doc.get("source_bytes", 0)):
         raise ValueError("source_inventory_mismatch")
-    for entry in scan.get("files", []):
-        key = "source/" + entry["path"]
-        if key in sources and sha256_bytes(sources[key]) != entry["sha256"]:
+    if sources and not doc.get("source_snapshot_included"):
+        raise ValueError("undeclared_source_files")
+    actual = [{"path": k[7:], "size": len(v), "sha256": sha256_bytes(v)} for k, v in sorted(sources.items())]
+    if "source_snapshot_inventory_v1" in doc:
+        if doc["source_snapshot_inventory_v1"] != actual:
             raise ValueError("source_file_mismatch")
+    elif sources:
+        warnings.append("legacy_source_snapshot_no_full_digest")
+    if doc.get("source_snapshot_included") and doc["context_units_storage_mode"] == "full":
+        if {"source/" + row["path"] for row in scan["files"]} != set(sources):
+            raise ValueError("source_snapshot_path_mismatch")
+        for entry in scan["files"]:
+            raw = sources["source/" + entry["path"]]
+            if (len(raw) != entry["size"] or
+                    (entry.get("sha256_mode") != "sampled_inventory" and sha256_bytes(raw) != entry["sha256"])):
+                raise ValueError("source_file_mismatch")
 
 
 def _prompts(rows, doc):
@@ -242,12 +377,13 @@ def inspect_files(files, *, deep=False, allow_extensions=False):
         typed = any("memory_record" in (e.get("metadata") or {}) for e in events)
         prompts = history.rows(files[s.PROMPT_LOG_PATH])
         _prompts(prompts, doc)
-        _sources(files, doc)
-        _workflow(files, doc)
+        _sources(files, doc, warnings)
+        _workflow(files, doc, events)
         _zones(files)
         if typed and deep:
             warnings.append("live_policy_cannot_reconstruct_past_trust")
-        counters["snapshot_prefixes_verified"] = _snapshots(files, doc, events, deep and not typed)
+        counters["snapshot_prefixes_verified"] = _snapshots(files, doc, events, deep and not typed,
+                                                          counters=counters, warnings=warnings)
         counters["instruction_count"] = len(evidence.instruction_rows(None, None, doc, events, files=files))
         layers = s._derive_layered_indexes(events, prompts)
         expected = s._layer_update_bytes(events, prompts, layers=layers)

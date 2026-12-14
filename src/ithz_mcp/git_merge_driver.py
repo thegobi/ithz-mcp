@@ -100,6 +100,7 @@ def _archive_layers(archive: Path) -> dict[str, Any]:
             "workflow_index": workflow_index,
             "workflow_profiles": workflow_profiles,
             "workflow_prompts": workflow_prompts,
+            "workflow_raw": files.get(WORKFLOW_PROMPT_LOG_PATH, b""),
             "HEAD": _read_text_optional(project, REF_HEAD_PATH),
             "main": _read_text_optional(project, REF_MAIN_PATH),
             "archive_sha256": status["archive_sha256"],
@@ -320,14 +321,21 @@ def _merge_workflows(base_layers: dict[str, Any], ours_layers: dict[str, Any], t
     theirs_default = str((theirs_layers.get("workflow_index") or {}).get("default_profile", base_default))
     default_profile, default_conflicts = _merge_default_ref(base_default, ours_default, theirs_default)
     conflicts.extend(default_conflicts)
-    prompt_rows: list[dict[str, Any]] = []
-    seen_prompts: set[str] = set()
-    for row in [*(base_layers.get("workflow_prompts") or []), *(ours_layers.get("workflow_prompts") or []), *(theirs_layers.get("workflow_prompts") or [])]:
-        key = _workflow_prompt_hash(row)
-        if key not in seen_prompts:
+    base_log = base_layers.get("workflow_prompts", [])
+    prompt_rows = list(ours_layers.get("workflow_prompts", []))
+    other_log = theirs_layers.get("workflow_prompts", [])
+    for side in (ours_layers, theirs_layers):
+        if (side.get("workflow_prompts", [])[:len(base_log)] != base_log or
+                not side.get("workflow_raw", b"").startswith(base_layers.get("workflow_raw", b""))):
+            conflicts.append("historical_workflow_modified")
+    seen = {(r["profile_id"], r["revision"]): r for r in prompt_rows}
+    for row in other_log[len(base_log):]:
+        key = (row["profile_id"], row["revision"])
+        if key not in seen:
             prompt_rows.append(dict(row))
-            seen_prompts.add(key)
-    prompt_rows.sort(key=lambda row: (_workflow_prompt_hash(row), str(row.get("profile_id", ""))))
+            seen[key] = row
+        elif row != seen[key]:
+            conflicts.append("conflicting_workflow_log")
     profile_rows = [
         {
             "profile_id": pid,
@@ -550,11 +558,17 @@ def git_merge_ithz(base: Path, ours: Path, theirs: Path, out: Path, report: Path
         else:
             layer_updates[PROMPT_LOG_PATH] = _jsonl_bytes(merged_prompts)
         layer_updates[WORKFLOW_INDEX_PATH] = dump_pretty(workflow_index).encode("utf-8")
-        layer_updates[WORKFLOW_PROMPT_LOG_PATH] = _jsonl_bytes(workflow_prompts)
+        layer_updates[WORKFLOW_PROMPT_LOG_PATH] = history.append_bytes(
+            ours_layers["workflow_raw"], _jsonl_bytes(workflow_prompts[len(ours_layers["workflow_prompts"]):]))
         for pid, profile in merged_workflows.items():
             layer_updates[workflow_profile_path(pid)] = dump_pretty(profile).encode("utf-8")
         layer_updates["manifest.json"] = dump_pretty(manifest).encode("utf-8")
-        update = update_archive_files_bytes(project, layer_updates, expected_archive_sha256=ours_layers["archive_sha256"])
+        from contextlib import nullcontext
+        from .verification import separate_export
+        scope = (separate_export(project, layer_updates[PROMPT_LOG_PATH], out, ours)
+                 if skipped_private and merged_prompts[:len(prior)] != prior else nullcontext())
+        with scope:
+            update = update_archive_files_bytes(project, layer_updates, expected_archive_sha256=ours_layers["archive_sha256"])
         out.parent.mkdir(parents=True, exist_ok=True)
         with _archive_write_lock(out, "git_merge"), publication.stage(out) as folder:
             candidate = folder / "new.ithz"

@@ -369,6 +369,7 @@ def archive_update_workflow_profile(
                     "owner": owner,
                     "revision": revision,
                     "profile_hash": profile["profile_hash"],
+                    "workflow_prompt_hash": prompt_update["workflow_prompt_hash"] if prompt_update else None,
                     "source_docs": source_docs,
                 },
             }

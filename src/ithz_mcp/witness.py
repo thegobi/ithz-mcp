@@ -14,14 +14,18 @@ from . import generations, history, verification
 from .canonical_json import dumps
 from .hashing import stable_json_hash
 
-VERSION = "ithz.witness.v1"
-DOMAIN = b"ithz:history-witness:v1\0"
+LEGACY = "ithz.witness.v1"
+VERSION = "ithz.witness.v2"
+DOMAIN = b"ithz:history-witness:v2\0"
 PROJECT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}")
 ZERO = "0"*64
 
 
 def signed_bytes(body):
-    return DOMAIN + dumps(history.strict_value(body)).encode("utf-8")
+    if not isinstance(body, dict) or body.get("schema") not in (VERSION, LEGACY):
+        raise ValueError("invalid_witness_version")
+    domain = DOMAIN if body["schema"] == VERSION else b"ithz:history-witness:v1\0"
+    return domain + dumps(history.strict_value(body)).encode("utf-8")
 
 
 def verify_ed25519(public_key_hex, payload, signature):
@@ -44,11 +48,13 @@ def verify_ed25519(public_key_hex, payload, signature):
         raise ValueError("invalid_signature") from exc
 
 
-def _streams(files):
+def _streams(files, schema=VERSION):
     from . import native_archive_store as store
     from .instruction_memory import INSTRUCTION_LOG_PATHS
     logs = (store.EVENT_LOG_PATH, store.PROMPT_LOG_PATH, *INSTRUCTION_LOG_PATHS.values(),
             "zones/cross_zone_events.jsonl")
+    if schema == VERSION:
+        logs += (store.WORKFLOW_PROMPT_LOG_PATH,)
     return {path: files.get(path, b"") for path in logs}
 
 
@@ -61,19 +67,21 @@ def _fixed(files, count):
                               and int(key.rsplit("_", 1)[1][:-5]) <= count)})
 
 
-def _body(files, generation, project_id, sequence, previous):
+def _body(files, generation, project_id, sequence, previous, schema=VERSION):
     if (not isinstance(project_id, str) or not PROJECT.fullmatch(project_id) or
             type(sequence) is not int or sequence < 1 or not verification.SHA.fullmatch(generation) or
             not verification.SHA.fullmatch(previous) or ((sequence == 1) != (previous == ZERO))):
         raise ValueError("invalid_witness_identity")
     doc = history.loads(files["manifest.json"])
     count = doc.get("snapshot_count", 0)
-    return {"schema": VERSION, "project_id": project_id, "sequence": sequence, "previous": previous,
+    if type(count) is not int or type(doc.get("memory_event_count", 0)) is not int:
+        raise ValueError("invalid_witness_count")
+    return {"schema": schema, "project_id": project_id, "sequence": sequence, "previous": previous,
             "generation": generation, "events": doc.get("memory_event_count", 0), "snapshots": count,
             "fixed_sha256": _fixed(files, count), "receipt_count": len(doc.get(history.CHAIN, [])),
             "receipts": stable_json_hash(doc.get(history.CHAIN, [])),
             "streams": {k: {"size": len(v), "sha256": hashlib.sha256(v).hexdigest()}
-                        for k, v in _streams(files).items()}}
+                        for k, v in _streams(files, schema).items()}}
 
 
 @generations.consistent
@@ -90,7 +98,7 @@ def request(project, project_id, sequence=1, previous=ZERO, native_exe=None):
 
 def _compare(files, generation, doc, body):
     from . import native_archive_store as s
-    existing = _streams(files)
+    existing = _streams(files, body["schema"])
     keys = set(_body(files, generation, body["project_id"], body["sequence"], body["previous"]))
     if set(body) != keys or set(body["streams"]) != set(existing):
         raise ValueError("invalid_anchor_fields")
@@ -135,25 +143,28 @@ def check(files, generation, *, project_id, public_key_hex, pinned_head, chain):
             raise ValueError("invalid_anchor_envelope")
         body = item["body"]
         verify_ed25519(public_key_hex, signed_bytes(body), item["signature"])
-        if (body.get("schema") != VERSION or body.get("project_id") != project_id
+        if (body.get("schema") not in (VERSION, LEGACY) or body.get("project_id") != project_id
                 or body.get("sequence") != sequence or body.get("previous") != parent):
             raise ValueError("anchor_chain_or_scope")
+        if prior and prior["schema"] == VERSION and body["schema"] != VERSION:
+            raise ValueError("anchor_scope_downgrade")
         _compare(files, generation, doc, body)
         if prior and (any(body[k] < prior[k] for k in ("events", "snapshots", "receipt_count")) or any(
-                row["size"] < prior["streams"][key]["size"] for key, row in body["streams"].items())):
+                body["streams"][key]["size"] < row["size"] for key, row in prior["streams"].items())):
             raise ValueError("nonmonotonic_anchor_history")
         parent, prior = stable_json_hash(item), body
     if parent != pinned_head:
         raise ValueError("anchor_head_mismatch")
     if prior["generation"] == generation:
-        if prior != _body(files, generation, project_id, len(chain), prior["previous"]):
+        if prior != _body(files, generation, project_id, len(chain), prior["previous"], prior["schema"]):
             raise ValueError("anchor_generation_mismatch")
         status = "pinned_generation"
     elif doc.get("memory_event_count", 0) > prior["events"]:
         status = "consistent_extension_unwitnessed_tail"
     else:
         raise ValueError("archive_replaced_or_unwitnessed_nonappend")
-    return {"external_anchor": status, "witnessed_events": prior["events"], "witness_head": pinned_head,
+    return {"external_anchor": status, "witness_schema": prior["schema"],
+            "workflow_prefix_witnessed": prior["schema"] == VERSION, "witnessed_events": prior["events"], "witness_head": pinned_head,
             "witness_chain_length": len(chain), "entire_generation_witnessed": status == "pinned_generation"}
 
 
