@@ -18,6 +18,7 @@ IGNORED_DIRS = {
     ".git",
     ".ithz-install",
     ".ithz_mcp",
+    ".ithz-streams",
     ".ithz-context",
     ".antigravity",
     ".claude",

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from . import VERSION
@@ -19,19 +21,17 @@ from .rag import RAG_PACK_SCHEMA, compile_rag_context_pack, rag_search, rag_stat
 from .storage import state_dir
 from .task_checkpoint import archive_finalize_task, archive_ingest_project_memory, queue_archive_finalize_task, should_queue_checkpoint
 from .workflow_profiles import archive_adopt_project_workflow, archive_update_workflow_profile, workflow_context_pack, workflow_profile_status
-from . import development_workflow
+from . import development_workflow, stream_archive
 
 MAX_RESPONSE_BYTES = 65536
 MAX_CONTEXT_PACK_BYTES = 12000
 MEMORY_FIRST_INSTRUCTIONS = (
-    "This project uses ITHZ-MCP as deterministic project memory. Read project.md as the bootstrap manifest when "
-    "the host makes project bootstrap files available. Before broad codebase reads, call ithz_context_status and "
-    "ithz_workflow_profile_status, then ithz_focus_context_pack for the task. Use its working set first; request "
-    "ithz_archive_get_context_pack or ithz_get_context_pack only when fallback_required is true or direct evidence is still missing. "
-    "Do not treat ITHZ-MCP as a Git replacement, production database, cloud sync product, or universal token-saving system."
-    " At each new task, first propose its concrete workflow with ithz_workflow_plan: task steps, advisory agent roles, dependencies, checks, bounded repair loops and approval boundaries."
-    " Present that plan, then execute within existing host/user authorization; routine authorized work needs no extra plan approval."
-    " The host performs implementation and agent dispatch. MCP38 coordinates durable evidence only; it does not start background agents or grant permissions."
+    "Read project.md if available. Each task: first propose and present the ithz_workflow_plan. "
+    "The host executes and dispatches within existing authorization, without extra plan approval. "
+    "Before broad reads call ithz_context_status and ithz_workflow_profile_status, then ithz_focus_context_pack. "
+    "Use its working set first. Request ithz_archive_get_context_pack or ithz_get_context_pack only for "
+    "fallback_required=true or missing evidence. ITHZ is deterministic project memory; avoid claims of "
+    "Git replacement, production storage, cloud sync or guaranteed token savings."
 )
 
 LEGACY_TOOLS = {
@@ -120,6 +120,8 @@ def active_tools(storage_profile: str = "legacy", server_mode: str = "read-only"
     tools = set(ARCHIVE_ONLY_TOOLS if storage_profile == "native-archive" else LEGACY_TOOLS)
     if server_mode == "write-enabled":
         tools |= WRITE_TOOLS
+        if storage_profile == "native-archive":
+            tools |= stream_archive.NAMES
     return tools
 
 
@@ -127,15 +129,16 @@ def memory_instructions(storage_profile: str = "legacy", server_mode: str = "rea
     if server_mode == "write-enabled":
         return (
             MEMORY_FIRST_INSTRUCTIONS
-            + " This write-enabled profile is explicit and native: at the end of every completed task, before the final answer, "
-            "call ithz_archive_auto_checkpoint with a concise task name, summary_text, decisions, gates, risks, next steps, changed files and commands when known. "
-            "If the user gives a durable project workflow rule, decision, gate, risk, must-not-break rule, allowed claim, blocked claim, reviewer note or replication-pack record, call the matching typed durable or project-ledger tool before finishing. Use ithz_archive_append_memory_record for a source-bound MCP36 abstraction; unverified free-text events must not be promoted as typed memory. "
-            "Use this tool unless the user explicitly says not to write memory or the task produced no durable project memory. "
-            "The tool writes to project.ithz, applies redaction, uses the native archive path, and is the preferred end-of-task checkpoint mechanism."
+            + " Skip all memory writes on user opt-out or no durable outcome. Otherwise, before replying, "
+            "record user-given durable rules, decisions, gates, risks, allowed/blocked claims, reviewer notes "
+            "and replication packs with their matching typed tools. Use ithz_archive_append_memory_record "
+            "only for source-bound abstractions; never promote unverified text. Finish with ithz_archive_auto_checkpoint: "
+            "redacted task and summary_text plus known decisions, gates, risks, next steps, changed files and commands."
         )
     return (
         MEMORY_FIRST_INSTRUCTIONS
-        + " This read-only profile must not write memory. For end-of-task memory, use the separate write-enabled profile and its ithz_archive_auto_checkpoint tool."
+        + " Read-only: never write here. For durable outcomes, use the separate write-enabled profile's "
+        "ithz_archive_auto_checkpoint before replying unless the user opts out."
     )
 
 
@@ -529,6 +532,15 @@ def mcp_tool_schemas(storage_profile: str = "legacy", server_mode: str = "read-o
         _tool_schema("ithz_workflow_resume", "Write profile only: revalidate snapshot, contract, budget and pending attempts. Unknown interrupted check outcomes block; no blind retry or lock stealing.", workflow_props, ["workflow_id"]),
         _tool_schema("ithz_workflow_cancel", "Write profile only: cancel future work and preserve attempt/evidence history. An active check holds a lock until its timeout; cancellation does not terminate its process tree.", workflow_props, ["workflow_id"]),
     ])
+    session = {"session": {"type": "string", "pattern": "^[0-9a-f]{32}$"}}
+    schemas.extend([
+        _tool_schema("ithz_stream_begin", "Start a native v2 archive in the configured project. No file list required.", {}),
+        _tool_schema("ithz_stream_add", "Compress one file. Supply either data_base64 or inbox_sha256. For local handoff the producer atomically publishes a file named by its lowercase SHA-256 in the inbox returned by begin. Independent adds may overlap.", {
+            **session, "name": {"type": "string"}, "data_base64": {"type": "string"},
+            "inbox_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+        }, ["session", "name"]),
+        _tool_schema("ithz_stream_end", "Seal the session and return the local archive path and its SHA-256.", session, ["session"]),
+    ])
     allowed = active_tools(storage_profile, server_mode)
     return [schema for schema in schemas if schema["name"] in allowed]
 
@@ -565,6 +577,8 @@ def _why_file_readonly(project: Path, rel_path: str) -> dict[str, Any]:
 def call_tool(method: str, params: dict[str, Any], default_project: Path, storage_profile: str = "legacy", server_mode: str = "read-only") -> Any:
     if method not in active_tools(storage_profile, server_mode) and method not in {"ithz_record_task_summary", "ithz_context_commit", "ithz_update_after_task"}:
         raise RpcError(-32601, "unknown_method", {"method": method})
+    if method in stream_archive.NAMES:
+        return stream_archive.dispatch(method, default_project, params)
     project = _project(default_project, params)
     if method in WORKFLOW_READ_TOOLS | WORKFLOW_WRITE_TOOLS:
         return development_workflow.dispatch(method.removeprefix("ithz_workflow_"), project, params)
@@ -856,7 +870,7 @@ def _compact_tool_structured_content(value: Any) -> dict[str, Any]:
     clean = sanitize_json_value(value)
     if not isinstance(clean, dict):
         return {"value": clean}
-    if clean.get("schema") == development_workflow.SCHEMA:
+    if clean.get("schema") in (development_workflow.SCHEMA, stream_archive.SCHEMA):
         return clean
     update = clean.get("update") if isinstance(clean.get("update"), dict) else {}
     append = clean.get("append") if isinstance(clean.get("append"), dict) else {}
@@ -988,6 +1002,10 @@ def handle_line(line: str, default_project: Path, storage_profile: str = "legacy
         req = json.loads(line)
     except json.JSONDecodeError as exc:
         return _error(None, -32700, "parse_error", {"detail": str(exc)})
+    return _handle_parsed(req, default_project, storage_profile, server_mode)
+
+
+def _handle_parsed(req, default_project, storage_profile, server_mode):
     req_id = req.get("id") if isinstance(req, dict) else None
     try:
         return handle_request(req, default_project, storage_profile, server_mode)
@@ -1014,10 +1032,55 @@ def _write_jsonrpc_line(stdout: Any, value: dict[str, Any]) -> None:
 def serve_stdio(default_project: Path, stdin: Any, stdout: Any, protocol: str = "mcp", storage_profile: str = "legacy", server_mode: str = "read-only") -> None:
     if protocol == "direct":
         _write_jsonrpc_line(stdout, _status(default_project, storage_profile, server_mode))
+    if storage_profile == "native-archive" and server_mode == "write-enabled":
+        serve_stream_stdio(default_project, stdin, stdout, storage_profile, server_mode)
+        return
     for line in stdin:
         response = handle_line(line, default_project, storage_profile, server_mode)
         if response is not None:
             _write_jsonrpc_line(stdout, response)
+
+
+def serve_stream_stdio(project, stdin, stdout, profile, mode):
+    output_lock = Lock()
+
+    def respond(request):
+        response = _handle_parsed(request, project, profile, mode)
+        if response is not None:
+            with output_lock:
+                _write_jsonrpc_line(stdout, response)
+
+    # Preserve request order across END and other tools. Only independent
+    # ADDs overlap. Bound outstanding messages, including their base64 bodies.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        pending = set()
+        for line in stdin:
+            try:
+                request = json.loads(line)
+            except json.JSONDecodeError as exc:
+                for future in pending:
+                    future.result()
+                pending.clear()
+                with output_lock:
+                    _write_jsonrpc_line(stdout, _error(None, -32700, "parse_error", {"detail": str(exc)}))
+                continue
+            del line
+            params = request.get("params") if isinstance(request, dict) else None
+            is_add = isinstance(params, dict) and request.get("method") == "tools/call" and params.get("name") == "ithz_stream_add"
+            if is_add:
+                pending.add(pool.submit(respond, request))
+                if len(pending) >= 4:
+                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        future.result()
+            else:
+                for future in pending:
+                    future.result()
+                pending.clear()
+                respond(request)
+            del request, params
+        for future in pending:
+            future.result()
 
 
 def client_smoke(project: Path) -> list[dict[str, Any]]:

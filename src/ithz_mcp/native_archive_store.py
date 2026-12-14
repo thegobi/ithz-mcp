@@ -76,7 +76,9 @@ ARCHIVE_TEXT_EXTS = {".md", ".txt", ".py", ".js", ".ts", ".php", ".cpp", ".hpp",
 ARCHIVE_BINARY_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".svgz", ".zip", ".gz", ".7z", ".rar", ".pdf", ".docx", ".xlsx", ".pptx", ".mp4", ".mov", ".avi", ".dll", ".exe", ".so", ".bin"}
 DEFAULT_ARCHIVE_LOCK_WAIT_SECONDS = 2.0
 DEFAULT_SNAPSHOT_AUTO_MAX_ARCHIVE_BYTES = 1_000_000
-DEFAULT_NATIVE_UPDATE_TIMEOUT_SECONDS = 60.0
+DEFAULT_NATIVE_UPDATE_TIMEOUT_SECONDS = 300.0
+MAX_NATIVE_UPDATE_TIMEOUT_SECONDS = 3600.0
+NATIVE_UPDATE_TIMEOUT_ENV = "ITHZ_MCP_NATIVE_UPDATE_TIMEOUT_SECONDS"
 DEFAULT_NATIVE_UPDATE_DIRECT_REPACK_BYTES = 8_000_000
 
 
@@ -1171,7 +1173,7 @@ def _update_archive_files_by_repack(
             ["--extract", str(archive), "--output", str(extracted), "--verify=safe"],
             native_exe,
             cwd=tmp_root,
-            timeout=DEFAULT_NATIVE_UPDATE_TIMEOUT_SECONDS,
+            timeout=_native_update_timeout_seconds(),
         )
         if extract_result.returncode != 0:
             stdout = extract_result.stdout.decode("utf-8", errors="replace")
@@ -1182,7 +1184,7 @@ def _update_archive_files_by_repack(
             ["--pack-folder", str(extracted), "--archive", str(new_archive), "--verify=" + verify],
             native_exe,
             cwd=tmp_root,
-            timeout=DEFAULT_NATIVE_UPDATE_TIMEOUT_SECONDS,
+            timeout=_native_update_timeout_seconds(),
         )
         stdout = pack_result.stdout.decode("utf-8", errors="replace")
         stderr = pack_result.stderr.decode("utf-8", errors="replace")
@@ -1249,6 +1251,26 @@ def _archive_write_lock(archive: Path, phase: str = "archive_write", wait_second
             lock.unlink()
         except FileNotFoundError:
             pass
+
+
+def _native_update_timeout_seconds() -> float:
+    """Timeout for ithz-native update/extract/pack calls.
+
+    Large archives on Windows (thousands of logical files, real-time AV scanning) can exceed
+    the former fixed 60 s limit; the repack fallback then failed with the same limit too.
+    Override with ITHZ_MCP_NATIVE_UPDATE_TIMEOUT_SECONDS; invalid, non-positive or non-finite values fall back
+    to the default and values are capped at MAX_NATIVE_UPDATE_TIMEOUT_SECONDS.
+    """
+    raw = os.environ.get(NATIVE_UPDATE_TIMEOUT_ENV)
+    if not raw:
+        return DEFAULT_NATIVE_UPDATE_TIMEOUT_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_NATIVE_UPDATE_TIMEOUT_SECONDS
+    if value != value or value <= 0 or value == float("inf"):
+        return DEFAULT_NATIVE_UPDATE_TIMEOUT_SECONDS
+    return min(value, MAX_NATIVE_UPDATE_TIMEOUT_SECONDS)
 
 
 def _archive_lock_wait_seconds() -> float:
@@ -1509,7 +1531,7 @@ def update_archive_files_bytes(project: Path, updates: dict[str, bytes], native_
                 ["--update-files", str(archive), "--input", str(payload_path), "--verify=" + verify],
                 exe,
                 cwd=Path(tmp),
-                timeout=DEFAULT_NATIVE_UPDATE_TIMEOUT_SECONDS,
+                timeout=_native_update_timeout_seconds(),
             )
             if result.returncode == 124:
                 return _update_archive_files_by_repack(
