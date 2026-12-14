@@ -103,80 +103,97 @@ def _validate(req):
 def transition(project, **request):
     req = history.strict_value(request)
     step = _validate(req)
-    task, scope, owner = req["task_id"], req["scope"], req["owner"]
-    op = stable_json_hash({"id": req["operation_id"]})
     if control.frozen() or not control.configured():
         raise control.Denied("signed_host_authority_required")
     with control.locked(project) as host:
-        stopped = host.epoch["state"] == "STOP"
-        action = ("review" if step == "approve" else step if step in control.DRAIN and stopped else "task")
+        return _locked_transition(host, req, step, {})
+
+
+def _locked_transition(host, req, step, extension):
+    """Caller owns the admission lock. Basic metadata is validated by the service."""
+    task, scope, owner = req["task_id"], req["scope"], req["owner"]
+    op = stable_json_hash({"id": req["operation_id"]})
+    stopped = host.epoch["state"] == "STOP"
+    action = ("review" if step == "approve" else step if step in control.DRAIN and stopped else "task")
+    host.authorize(action, scope, req["expected_head"])
+    db = host.db
+    if not extension and db.execute("SELECT 1 FROM sqlite_master WHERE name='basic_effects'").fetchone():
+        raise control.Denied("basic_profile_required")
+    fingerprint = stable_json_hash({"actor": host.actor, "request": req, **extension})
+    rows = _history(db, task)
+    collision = db.execute("SELECT task,rev FROM transitions WHERE op=?", (op,)).fetchone()
+    if collision:
+        if collision[0] != task or rows[collision[1]-1]["request_sha256"] != fingerprint:
+            raise control.Denied("task_operation_conflict")
+        return _expose(rows[collision[1]-1], replay=True)
+    if len(rows) != req["expected_revision"]:
+        raise control.Denied("task_revision_conflict")
+    previous = rows[-1] if rows else None
+    current = previous["state"] if previous else None
+    rule = NORMAL.get(step)
+    if extension and step == "recover":
+        rule = ({"blocked"}, "acknowledged")
+    if extension and step == "checkpoint":
+        rule = ({"processing"}, "processing")
+    if not rule or current not in rule[0]:
+        raise control.Denied("task_transition_forbidden")
+    if previous and (previous["scope"] != scope or previous["owner"] != owner):
+        raise control.Denied("task_assignment_conflict")
+    creator = rows[0]["actor"] if rows else host.actor
+    if step in ("deliver", "create"):
+        if host.actor != creator or not any(r["actor"] == owner and "task" in r["actions"] and
+                                           scope in r["scopes"] for r in host.epoch["permissions"]):
+            raise control.Denied("task_delivery_denied")
+    elif step == "approve":
+        if host.actor.casefold() in {owner.casefold(), creator.casefold()}:
+            raise control.Denied("task_self_approval")
+        if req["evidence_sha256"] != previous["result_sha256"]:
+            raise control.Denied("task_result_mismatch")
+    elif host.actor != owner and not (host.actor == creator and (
+            step in ("cancel", "escalate") or (step in ("stop_checkpoint", "stop_ack", "resume")
+            and (previous.get("suspended_from") or current) in ("created", "delivered")))):
+        raise control.Denied("task_owner_required")
+    if step in {"stop_checkpoint", "stop_ack"} and not stopped:
+        raise control.Denied("stop_epoch_required")
+    state = rule[1]
+    suspended_from = (current if step == "stop_checkpoint" else
+                      previous["suspended_from"] if step == "stop_ack" else None)
+    if step == "resume":
+        if host.epoch["epoch"] <= previous["epoch"]:
+            raise control.Denied("fresh_mandate_required")
+        prior = previous.get("suspended_from") or current
+        if prior in ("created", "delivered", "completed"):
+            state = prior
+        elif prior not in ("acknowledged", "reserved", "processing", "blocked", "escalated"):
+            raise control.Denied("unknown_suspended_phase")
+        if state == "acknowledged" and not any(r["action"] == "ack" for r in rows):
+            state = "delivered"
+    elif previous and step not in ("stop_checkpoint", "stop_ack", "cancel") and previous["epoch_head"] != host.head:
+        raise control.Denied("task_stale_mandate")
+    result = (req.get("evidence_sha256") if step == "complete" else
+              previous.get("result_sha256") if previous else None)
+    body = {"schema": VERSION, "task_id": task, "revision": len(rows)+1, "scope": scope, "owner": owner,
+            "actor": host.actor, "action": step, "state": state,
+            "suspended_from": suspended_from, "result_sha256": result,
+            "epoch": host.epoch["epoch"], "epoch_head": host.head, "mandate_id": host.epoch["mandate_id"],
+            "operation_hash": op, "request_sha256": fingerprint, "recorded_at": control.utc_now().isoformat(),
+            "evidence_sha256": req.get("evidence_sha256"), "acceptance": req.get("acceptance"),
+            "previous": previous["receipt_sha256"] if previous else control.ZERO}
+    if extension:
+        body.update(extension)
+    digest = stable_json_hash(body)
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        if extension:
+            from .basic import admit_transition
+            admit_transition(host, rows, req, extension)
+        if action == "review":
+            control._redact(control._spend, host, action, scope, req)
         host.authorize(action, scope, req["expected_head"])
-        db = host.db
-        fingerprint = stable_json_hash({"actor": host.actor, "request": req})
-        rows = _history(db, task)
-        collision = db.execute("SELECT task,rev FROM transitions WHERE op=?", (op,)).fetchone()
-        if collision:
-            if collision[0] != task or rows[collision[1]-1]["request_sha256"] != fingerprint:
-                raise control.Denied("task_operation_conflict")
-            return _expose(rows[collision[1]-1], replay=True)
-        if len(rows) != req["expected_revision"]:
-            raise control.Denied("task_revision_conflict")
-        previous = rows[-1] if rows else None
-        current = previous["state"] if previous else None
-        if current not in NORMAL[step][0]:
-            raise control.Denied("task_transition_forbidden")
-        if previous and (previous["scope"] != scope or previous["owner"] != owner):
-            raise control.Denied("task_assignment_conflict")
-        creator = rows[0]["actor"] if rows else host.actor
-        if step in ("deliver", "create"):
-            if host.actor != creator or not any(r["actor"] == owner and "task" in r["actions"] and
-                                               scope in r["scopes"] for r in host.epoch["permissions"]):
-                raise control.Denied("task_delivery_denied")
-        elif step == "approve":
-            if host.actor.casefold() in {owner.casefold(), creator.casefold()}:
-                raise control.Denied("task_self_approval")
-            if req["evidence_sha256"] != previous["result_sha256"]:
-                raise control.Denied("task_result_mismatch")
-        elif host.actor != owner and not (host.actor == creator and (
-                step in ("cancel", "escalate") or (step in ("stop_checkpoint", "stop_ack", "resume")
-                and (previous.get("suspended_from") or current) in ("created", "delivered")))):
-            raise control.Denied("task_owner_required")
-        if step in {"stop_checkpoint", "stop_ack"} and not stopped:
-            raise control.Denied("stop_epoch_required")
-        state = NORMAL[step][1]
-        suspended_from = (current if step == "stop_checkpoint" else
-                          previous["suspended_from"] if step == "stop_ack" else None)
-        if step == "resume":
-            if host.epoch["epoch"] <= previous["epoch"]:
-                raise control.Denied("fresh_mandate_required")
-            prior = previous.get("suspended_from") or current
-            if prior in ("created", "delivered", "completed"):
-                state = prior
-            elif prior not in ("acknowledged", "reserved", "processing", "blocked", "escalated"):
-                raise control.Denied("unknown_suspended_phase")
-            if state == "acknowledged" and not any(r["action"] == "ack" for r in rows):
-                state = "delivered"
-        elif previous and step not in ("stop_checkpoint", "stop_ack", "cancel") and previous["epoch_head"] != host.head:
-            raise control.Denied("task_stale_mandate")
-        result = (req.get("evidence_sha256") if step == "complete" else
-                  previous.get("result_sha256") if previous else None)
-        body = {"schema": VERSION, "task_id": task, "revision": len(rows)+1, "scope": scope, "owner": owner,
-                "actor": host.actor, "action": step, "state": state,
-                "suspended_from": suspended_from, "result_sha256": result,
-                "epoch": host.epoch["epoch"], "epoch_head": host.head, "mandate_id": host.epoch["mandate_id"],
-                "operation_hash": op, "request_sha256": fingerprint, "recorded_at": control.utc_now().isoformat(),
-                "evidence_sha256": req.get("evidence_sha256"), "acceptance": req.get("acceptance"),
-                "previous": previous["receipt_sha256"] if previous else control.ZERO}
-        digest = stable_json_hash(body)
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            if action == "review":
-                control._redact(control._spend, host, action, scope, req)
-            host.authorize(action, scope, req["expected_head"])
-            db.execute("INSERT INTO transitions VALUES (?,?,?,?,?)", (op, task, len(rows)+1, dumps(body), digest))
-            db.execute("INSERT OR REPLACE INTO task_heads VALUES (?,?,?)", (task, len(rows)+1, digest))
-            db.commit()
-        except sqlite3.Error as exc:
-            db.rollback()
-            raise control.Denied("task_commit_uncertain_reconcile_by_operation") from exc
-        return _expose({**body, "receipt_sha256": digest})
+        db.execute("INSERT INTO transitions VALUES (?,?,?,?,?)", (op, task, len(rows)+1, dumps(body), digest))
+        db.execute("INSERT OR REPLACE INTO task_heads VALUES (?,?,?)", (task, len(rows)+1, digest))
+        db.commit()
+    except sqlite3.Error as exc:
+        db.rollback()
+        raise control.Denied("task_commit_uncertain_reconcile_by_operation") from exc
+    return _expose({**body, "receipt_sha256": digest})

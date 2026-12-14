@@ -1,4 +1,5 @@
 import hashlib
+import json
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -22,7 +23,13 @@ def sha256_file(path: Path) -> str:
 
 
 def stable_json_hash(value: Any) -> str:
-    return sha256_text(dumps(value))
+    # For well-formed Unicode the canonical sanitizer is an identity map.
+    # Strict encoding detects lone surrogates, including in dictionary keys.
+    try:
+        raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return sha256_bytes(raw.encode("utf-8", "strict"))
+    except (UnicodeEncodeError, TypeError):
+        return sha256_text(dumps(value))
 
 
 def hash_lines(lines: Iterable[str]) -> str:

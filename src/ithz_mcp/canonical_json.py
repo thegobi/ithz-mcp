@@ -9,9 +9,13 @@ def sanitize_text(value: str) -> str:
     """Return text that can always be encoded as valid UTF-8."""
     if not isinstance(value, str):
         return value
-    if not _SURROGATE_RE.search(value):
+    if value.isascii():
         return value
-    return _SURROGATE_RE.sub("\uFFFD", value)
+    try:
+        value.encode("utf-8", "strict")
+        return value
+    except UnicodeEncodeError:
+        return _SURROGATE_RE.sub("\uFFFD", value)
 
 
 def sanitize_json_value(value: Any) -> Any:
