@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from . import generations
+
 import math
 import re
 from pathlib import Path
@@ -300,6 +302,7 @@ def focus_context_pack_from_source(
     return result
 
 
+@generations.consistent
 def compile_focus_context_pack(
     project: Path,
     query: str,

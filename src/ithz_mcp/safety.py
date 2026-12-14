@@ -42,7 +42,7 @@ IGNORED_DIRS = {
 }
 
 IGNORED_PREFIXES = (".ithz/cache", ".ithz/tmp")
-IGNORED_FILE_NAMES = {".mcp.json", "mcp.json"}
+IGNORED_FILE_NAMES = {"project.ithz.writer", "project.ithz.lock", ".mcp.json", "mcp.json"}
 MAX_DEFAULT_FILE_BYTES = 2 * 1024 * 1024
 WINDOWS_RESERVED = {
     "con",
@@ -78,7 +78,7 @@ def ignore_reason(rel_path: str, size: int | None = None) -> str | None:
     parts = [p.lower() for p in PurePosixPath(rel).parts]
     if PurePosixPath(rel).name.lower() in IGNORED_FILE_NAMES:
         return "ignored_local_host_config"
-    if any(part in IGNORED_DIRS for part in parts):
+    if any(part in IGNORED_DIRS or part.startswith(".ithz-stage-") for part in parts):
         return "ignored_directory"
     if any(rel.lower().startswith(prefix) for prefix in IGNORED_PREFIXES):
         return "ignored_ithz_cache"
@@ -108,6 +108,12 @@ def safe_output_path(root: Path, rel_path: str) -> Path:
 
 
 def validate_archive_path(rel_path: str) -> None:
+    if not isinstance(rel_path, str) or not rel_path or len(rel_path.encode("utf-8")) > 240:
+        raise ValueError("invalid archive path length")
+    if any(c in ':*?"<>|' or ord(c) < 32 for c in rel_path):
+        raise ValueError("invalid archive path character")
+    if any(part in ("", ".", "..") for part in rel_path.split("/")):
+        raise ValueError("path traversal is not allowed")
     if "\\" in rel_path:
         raise ValueError("backslash paths are not allowed")
     if rel_path.startswith("/") or re.match(r"^[A-Za-z]:", rel_path):
@@ -119,7 +125,7 @@ def validate_archive_path(rel_path: str) -> None:
         raise ValueError("path is too long")
     for part in pp.parts:
         lowered = part.lower().rstrip(" .")
-        if lowered in WINDOWS_RESERVED:
+        if lowered.split(".", 1)[0] in WINDOWS_RESERVED:
             raise ValueError("windows reserved path segment")
         if part.endswith(".") or part.endswith(" "):
             raise ValueError("trailing dot or space is not allowed")

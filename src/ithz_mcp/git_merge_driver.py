@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import shutil
+import re
+from . import generations, history, publication
+from .hashing import sha256_bytes
 import subprocess
 import tempfile
 from pathlib import Path
@@ -11,7 +14,6 @@ from .canonical_json import dump_pretty, dumps
 from .hashing import sha256_file, stable_json_hash
 from .native_archive_store import (
     ARCHIVE_NAME,
-    BRANCH_MAIN_PATH,
     CONTEXT_COMMIT_INDEX_PATH,
     DECISION_LOG_PATH,
     EVENT_LOG_PATH,
@@ -21,14 +23,15 @@ from .native_archive_store import (
     REF_MAIN_PATH,
     WORKFLOW_INDEX_PATH,
     WORKFLOW_PROMPT_LOG_PATH,
-    _event_semantic_key,
+    _validate_append_only_events,
+    _verify_candidate,
+    _derive_layered_indexes,
+    _archive_write_lock,
     _jsonl_bytes,
     _layer_update_bytes,
     _load_archive_json_optional,
     _load_archive_jsonl_optional,
     _prompt_semantic_key,
-    _run_native,
-    _text_bytes,
     extract_archive_file_bytes,
     locate_native_ithz,
     native_archive_status,
@@ -58,6 +61,7 @@ def _read_text_optional(project: Path, inner_path: str, default: str = "") -> st
         raise
 
 
+@generations.consistent
 def _archive_layers(archive: Path) -> dict[str, Any]:
     with _archive_project(archive) as project:
         status = native_archive_status(project)
@@ -75,7 +79,14 @@ def _archive_layers(archive: Path) -> dict[str, Any]:
                 profile_id = str(row.get("profile_id", ""))
                 if profile_id:
                     workflow_profiles[profile_id] = _load_archive_json_optional(project, workflow_profile_path(profile_id), {})
+        view = generations.view(project_archive_path(project), locate_native_ithz())
+        files = view.inventory()
+        derived = set(_layer_update_bytes([], [])) | {"manifest.json", PROMPT_LOG_PATH, WORKFLOW_INDEX_PATH, WORKFLOW_PROMPT_LOG_PATH}
+        aux = {k: sha256_bytes(v) for k, v in files.items() if k not in derived and
+               not k.startswith(("context-commits/", "workflows/profiles/"))}
         return {
+            "raw": files[EVENT_LOG_PATH],
+            "aux": aux,
             "archive": str(archive),
             "status": status,
             "manifest": manifest,
@@ -89,7 +100,7 @@ def _archive_layers(archive: Path) -> dict[str, Any]:
             "workflow_prompts": workflow_prompts,
             "HEAD": _read_text_optional(project, REF_HEAD_PATH),
             "main": _read_text_optional(project, REF_MAIN_PATH),
-            "archive_sha256": sha256_file(archive),
+            "archive_sha256": status["archive_sha256"],
         }
 
 
@@ -128,6 +139,12 @@ def _validate_layer_payloads(name: str, layers: dict[str, Any]) -> list[str]:
     errors = []
     if not layers["status"].get("safe_verify_ok"):
         errors.append(f"{name}:archive_verify_failed")
+    if _validate_append_only_events(layers["events"]):
+        errors.append(f"{name}:invalid_event_history")
+    try:
+        history.validate_manifest(layers["manifest"], layers["events"], layers["raw"])
+    except ValueError:
+        errors.append(f"{name}:invalid_manifest_history")
     for event in layers["events"]:
         if redaction_block_reason(dumps(event)):
             errors.append(f"{name}:secret_like_event:{event.get('event_id')}")
@@ -141,37 +158,56 @@ def _validate_layer_payloads(name: str, layers: dict[str, Any]) -> list[str]:
 
 def _merge_events(base: list[dict[str, Any]], ours: list[dict[str, Any]], theirs: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
     conflicts: list[str] = []
-    base_by_id = {str(e.get("event_id")): _event_semantic_key(e) for e in base if e.get("event_id")}
-    for side_name, side in (("ours", ours), ("theirs", theirs)):
-        for event in side:
-            eid = str(event.get("event_id", ""))
-            key = _event_semantic_key(event)
-            if eid in base_by_id and base_by_id[eid] != key:
-                conflicts.append(f"{side_name}:historical_event_modified:{eid}")
+    for side, records in (("ours", ours), ("theirs", theirs)):
+        if records[:len(base)] != base:
+            conflicts.append(f"{side}:historical_event_modified")
     if conflicts:
         return [], conflicts
-    merged: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for event in base:
-        key = _event_semantic_key(event)
-        if key not in seen:
-            merged.append(dict(event))
-            seen.add(key)
-    new_events = []
-    for event in [*ours, *theirs]:
-        key = _event_semantic_key(event)
-        if key not in seen:
-            new_events.append(dict(event))
-            seen.add(key)
-    new_events.sort(key=lambda e: (_event_semantic_key(e), str(e.get("source", "")), str(e.get("text", ""))))
-    next_id = len(merged) + 1
-    for event in new_events:
-        original = event.get("event_id")
-        event["merged_from_event_id"] = original
-        event["event_id"] = f"evt_{next_id:06d}"
-        next_id += 1
+    # Keep every position in our prefix, even repeated identical observations.
+    merged = list(ours)
+    common = len(base)
+    while common < min(len(ours), len(theirs)) and ours[common] == theirs[common]:
+        common += 1
+    for incoming in theirs[common:]:
+        event = dict(incoming)
+        desired = f"evt_{len(merged)+1:06d}"
+        if event.get("event_id") != desired:
+            # Never silently remap signed content, citations or references.
+            payload = {k: v for k, v in event.items() if k != "event_id"}
+            if (event.get("supersedes") or (event.get("metadata") or {}).get("memory_record")
+                    or re.search(r"(?i)(?:evt|ctx|dec|snapshot)_\d+", dumps(payload))):
+                return [], ["ambiguous_event_reference"]
+            event["event_id"] = desired
         merged.append(event)
     return merged, []
+
+
+def _extend_receipts(manifest, other, merged, start, raw):
+    additions = merged[start:]
+    if not additions:
+        return
+    original = other["events"]
+    offset = len(original) - len(additions)
+    known = {item["id_hash"] for item in manifest.get(history.CHAIN, [])}
+    cursor = start
+    for item in other["manifest"].get(history.CHAIN, []):
+        if item["last"] <= offset:
+            continue
+        if item["first"] <= offset or item["id_hash"] in known:
+            raise ValueError("ambiguous_operation_identity")
+        n = item["last"] - item["first"] + 1
+        # Unreceipted historical records can precede a branch's first V1 receipt.
+        first = start + item["first"] - offset - 1
+        if first != cursor:
+            raise ValueError("noncontiguous_operation_history")
+        history.record(manifest, None, item["request_hash"], item["source_generation"],
+                       merged[:first+n], raw, merged[first:first+n],
+                       imported_id=item["id_hash"], recorded_utc=item["recorded_utc"])
+        cursor = first + n
+        known.add(item["id_hash"])
+    if cursor != len(merged):
+        history.record(manifest, "merge-" + other["archive_sha256"], stable_json_hash(merged[cursor:]),
+                       other["archive_sha256"], merged, raw, merged[cursor:])
 
 
 def _merge_prompts(base: list[dict[str, Any]], ours: list[dict[str, Any]], theirs: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str], int]:
@@ -299,6 +335,10 @@ def _merge_workflows(base_layers: dict[str, Any], ours_layers: dict[str, Any], t
 
 
 def git_merge_ithz(base: Path, ours: Path, theirs: Path, out: Path, report: Path | None = None) -> dict[str, Any]:
+    out = out.absolute()
+    if out.resolve() in (base.resolve(), theirs.resolve()) and out.resolve() != ours.resolve():
+        raise ValueError("merge_output_aliases_input")
+    expected = publication.generation(out)
     base_layers = _archive_layers(base)
     ours_layers = _archive_layers(ours)
     theirs_layers = _archive_layers(theirs)
@@ -308,6 +348,29 @@ def git_merge_ithz(base: Path, ours: Path, theirs: Path, out: Path, report: Path
     conflicts.extend(_validate_layer_payloads("theirs", theirs_layers))
     merged_events, event_conflicts = _merge_events(base_layers["events"], ours_layers["events"], theirs_layers["events"])
     conflicts.extend(event_conflicts)
+    if any(not side["raw"].startswith(base_layers["raw"]) for side in (ours_layers, theirs_layers)):
+        conflicts.append("historical_event_modified:raw_prefix")
+    if theirs_layers["aux"] not in (base_layers["aux"], ours_layers["aux"]):
+        conflicts.append("unmerged_auxiliary_changes")
+    if out.resolve() == ours.resolve() and expected != ours_layers["archive_sha256"]:
+        conflicts.append("stale_merge_target")
+    for side in (ours_layers, theirs_layers):
+        base_chain = base_layers["manifest"].get(history.CHAIN, [])
+        if side["manifest"].get(history.CHAIN, [])[:len(base_chain)] != base_chain:
+            conflicts.append("historical_receipts_modified")
+    events_raw = history.append_bytes(ours_layers["raw"], _jsonl_bytes(merged_events[len(ours_layers["events"]):]))
+    manifest = dict(ours_layers["manifest"])
+    if history.CHAIN in manifest:
+        manifest[history.CHAIN] = list(manifest[history.CHAIN])
+    if not conflicts:
+        try:
+            manifest["memory_event_count"] = len(merged_events)
+            _extend_receipts(manifest, theirs_layers, merged_events, len(ours_layers["events"]), events_raw)
+            history.validate_manifest(manifest, merged_events, events_raw)
+            if _validate_append_only_events(merged_events):
+                conflicts.append("invalid_merged_graph")
+        except ValueError:
+            conflicts.append("conflicting_operation_history")
     merged_prompts, prompt_conflicts, skipped_private = _merge_prompts(base_layers["prompts"], ours_layers["prompts"], theirs_layers["prompts"])
     conflicts.extend(prompt_conflicts)
     merged_workflows, workflow_index, workflow_prompts, workflow_conflicts = _merge_workflows(base_layers, ours_layers, theirs_layers)
@@ -340,13 +403,17 @@ def git_merge_ithz(base: Path, ours: Path, theirs: Path, out: Path, report: Path
         report_lines.extend(["## Conflicts", *[f"- {c}" for c in conflicts], ""])
     if report is None:
         report = out.with_suffix(out.suffix + ".merge_report.md")
+    if report.resolve() in {file.resolve() for file in (out, base, ours, theirs)} or report.is_symlink():
+        raise ValueError("merge_report_aliases_archive")
+    if report.exists():
+        publication.regular_file(report)
     report.parent.mkdir(parents=True, exist_ok=True)
     report.write_text("\n".join(report_lines), encoding="utf-8")
     result["report"] = str(report)
     if conflicts:
         return result
     with _archive_project(ours) as project:
-        manifest = _load_archive_json_optional(project, "manifest.json", {})
+        publication.check_generation(project_archive_path(project), ours_layers["archive_sha256"])
         manifest["memory_event_count"] = len(merged_events)
         manifest["prompt_record_count"] = len(merged_prompts)
         manifest["workflow_profile_count"] = len(merged_workflows)
@@ -354,15 +421,23 @@ def git_merge_ithz(base: Path, ours: Path, theirs: Path, out: Path, report: Path
         manifest["workflow_index_hash"] = workflow_index.get("workflow_index_hash", "")
         manifest["merge_driver"] = {
             "schema": "ithz_mcp_git_merge_driver_v1",
-            "base_sha256": sha256_file(base),
-            "ours_sha256": sha256_file(ours),
-            "theirs_sha256": sha256_file(theirs),
+            "base_sha256": base_layers["archive_sha256"],
+            "ours_sha256": ours_layers["archive_sha256"],
+            "theirs_sha256": theirs_layers["archive_sha256"],
             "merged_event_count": len(merged_events),
             "merged_prompt_summary_count": len(merged_prompts),
             "merged_workflow_profile_count": len(merged_workflows),
             "private_local_only_skipped": skipped_private,
         }
-        layer_updates = _layer_update_bytes(merged_events, merged_prompts)
+        layers = _derive_layered_indexes(merged_events, merged_prompts)
+        manifest.update(current_index_hash=layers["current_index"]["current_index_hash"],
+                        memory_synthesis_hash=layers["memory_synthesis"]["memory_synthesis_hash"],
+                        project_ledger_hash=layers["project_ledger"]["summary"]["project_ledger_hash"],
+                        prompt_summary_index_hash=layers["prompt_summary_index"]["prompt_summary_index_hash"])
+        manifest["archive_semantic_hash"] = stable_json_hash({"inputs": manifest["merge_driver"],
+                                                            "events": sha256_bytes(events_raw), "prompts": merged_prompts})
+        layer_updates = _layer_update_bytes(merged_events, merged_prompts, layers=layers)
+        layer_updates[EVENT_LOG_PATH] = events_raw
         layer_updates[PROMPT_LOG_PATH] = _jsonl_bytes(merged_prompts)
         layer_updates[WORKFLOW_INDEX_PATH] = dump_pretty(workflow_index).encode("utf-8")
         layer_updates[WORKFLOW_PROMPT_LOG_PATH] = _jsonl_bytes(workflow_prompts)
@@ -371,8 +446,13 @@ def git_merge_ithz(base: Path, ours: Path, theirs: Path, out: Path, report: Path
         layer_updates["manifest.json"] = dump_pretty(manifest).encode("utf-8")
         update_archive_files_bytes(project, layer_updates, expected_archive_sha256=sha256_file(project_archive_path(project)))
         out.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(project_archive_path(project), out)
-    result["archive_sha256"] = sha256_file(out)
+        with _archive_write_lock(out, "git_merge"), publication.stage(out) as folder:
+            candidate = folder / "new.ithz"
+            shutil.copyfile(project_archive_path(project), candidate)
+            for original, layers in ((base, base_layers), (ours, ours_layers), (theirs, theirs_layers)):
+                publication.check_generation(original, layers["archive_sha256"])
+            receipt = publication.publish(out, candidate, expected, lambda path: _verify_candidate(path, locate_native_ithz()))
+            result["archive_sha256"] = receipt["archive_sha256_after"]
     return result
 
 

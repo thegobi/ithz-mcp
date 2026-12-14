@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import generations
+from .hashing import sha256_file
 from .canonical_json import dump_pretty
 from .hashing import stable_json_hash
 from .native_archive_store import (
@@ -388,6 +390,7 @@ def discover_agent_history(
     }
 
 
+@generations.consistent
 def archive_import_agent_history(
     project: Path,
     sources: list[str] | None = None,
@@ -407,6 +410,7 @@ def archive_import_agent_history(
     if not archive_preexisting:
         build_native_archive(project, native_exe)
     exe = str(locate_native_ithz(native_exe))
+    expected = sha256_file(project_archive_path(project))
     existing = _load_archive_jsonl_optional(project, PROMPT_LOG_PATH, exe)
     seen = {str(row.get("semantic_prompt_hash")) for row in existing}
     rows = list(existing)
@@ -491,6 +495,7 @@ def archive_import_agent_history(
         "current",
         None,
         False,
+        expected_archive_sha256=expected,
         extra_updates=extra_updates,
         manifest_extra={
             "prompt_record_count": len(rows),

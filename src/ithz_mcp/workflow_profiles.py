@@ -4,6 +4,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from . import generations
 from .canonical_json import dump_pretty, dumps, sanitize_text
 from .hashing import sha256_file, stable_json_hash
 from .native_archive_store import (
@@ -238,6 +239,7 @@ def _write_project_bootstrap_if_missing(project: Path, profile_id: str) -> dict[
     return result
 
 
+@generations.consistent
 def archive_update_workflow_profile(
     project: Path,
     profile_id: str = "default",
@@ -254,6 +256,7 @@ def archive_update_workflow_profile(
     if not project_archive_path(project).exists():
         build_native_archive(project, native_exe)
     exe = str(locate_native_ithz(native_exe))
+    expected = sha256_file(project_archive_path(project))
     existing_index = _load_json_optional(project, WORKFLOW_INDEX_PATH, {"schema": WORKFLOW_INDEX_SCHEMA, "default_profile": "default", "profiles": []}, exe)
     profiles: dict[str, dict[str, Any]] = {}
     for row in existing_index.get("profiles", []) if isinstance(existing_index, dict) else []:
@@ -364,6 +367,7 @@ def archive_update_workflow_profile(
         "current",
         None,
         False,
+        expected_archive_sha256=expected,
         extra_updates=extra_updates,
         manifest_extra={
             "workflow_profile_count": len(profiles),
@@ -403,6 +407,7 @@ def archive_adopt_project_workflow(
     }
 
 
+@generations.consistent
 def workflow_profile_status(project: Path, native_exe: str | None = None) -> dict[str, Any]:
     project = project.resolve()
     if not project_archive_path(project).exists():
@@ -420,6 +425,7 @@ def workflow_profile_status(project: Path, native_exe: str | None = None) -> dic
     }
 
 
+@generations.consistent
 def workflow_context_pack(project: Path, profile_id: str, query: str, max_bytes: int = 20000, native_exe: str | None = None) -> dict[str, Any]:
     project = project.resolve()
     profile_id = safe_workflow_id(profile_id)

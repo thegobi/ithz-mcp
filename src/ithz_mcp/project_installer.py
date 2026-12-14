@@ -27,6 +27,8 @@ PROJECT_GITIGNORE_ENTRIES = (
     ".claude/",
     ".cursor/",
     "project.ithz.lock",
+    "project.ithz.writer",
+    ".ithz-stage-*/",
     "*.auto_mixed_plan.json",
     "auto_mixed_plan_summary.md",
     "native_ithz_p9_auto_mixed_plan_matrix.csv",
@@ -129,7 +131,6 @@ def cleanup_install_artifacts(project: Path, install_hash: str | None = None) ->
 
 def cleanup_native_diagnostics(project: Path) -> dict[str, Any]:
     targets = [
-        project / f"{project_archive_path(project).name}.lock",
         project / f"{project_archive_path(project).name}.auto_mixed_plan.json",
         project / "auto_mixed_plan_summary.md",
         project / "native_ithz_p9_auto_mixed_plan_matrix.csv",
@@ -263,9 +264,15 @@ def uninstall_project(
     keep_host_configs: bool = False,
 ) -> dict[str, Any]:
     project = project.resolve()
+    from contextlib import nullcontext
+    from .native_archive_store import _archive_write_lock
+    with _archive_write_lock(project_archive_path(project), "uninstall") if apply else nullcontext():
+        return _uninstall(project, apply, keep_project_md, keep_host_configs)
+
+
+def _uninstall(project, apply, keep_project_md, keep_host_configs):
     targets = [
         project_archive_path(project),
-        project / "project.ithz.lock",
         project / ".ithz-install",
         project / ".ithz-context",
     ]
@@ -407,7 +414,8 @@ def install_project(
         )
     else:
         archive = build_native_archive(project, native_exe, "safe", include_child_zones, index_mode)
-        result["actions"].append({"action": "built_project_ithz", "archive": archive["archive"], "archive_bytes": archive["archive_bytes"], "index_mode": index_mode})
+        archive_preexists = not archive["created"]
+        result["actions"].append({"action": "reused_existing_project_ithz" if archive_preexists else "built_project_ithz", "archive": archive["archive"], "archive_bytes": archive["archive_bytes"], "index_mode": index_mode})
     if archive_preexists:
         result["actions"].append({"action": "skipped_workflow_profile_adoption", "reason": "existing_project_ithz_reused", "profile": profile})
     else:

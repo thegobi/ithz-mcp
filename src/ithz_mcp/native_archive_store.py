@@ -7,25 +7,27 @@ import ctypes
 import hashlib
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
 import json
 import os
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
 from .bootstrap_contract import PROJECT_BOOTSTRAP
+from . import generations, history
+from .observability import current as current_operation
+from .observability import phase as timed_phase
+from .publication import (ArchiveWriteLockError as ArchiveWriteLockError, GenerationConflict, check_generation,
+                          generation, publish, stage, writer)
 from .canonical_json import dump_pretty, dumps, sanitize_json_value, sanitize_text
 from .context_index import search_index
 from .events import git_status
 from .hashing import sha256_file, stable_json_hash
 from .prompt_memory import _summarize_text, redact_text, redaction_status
-from .project_scan import scan_project
 from .safety import IGNORED_DIRS, ignore_reason, looks_binary, normalize_rel, redaction_block_reason, validate_archive_path
 from .scoring import query_intents, query_terms
 from .storage import read_json, write_json
@@ -80,10 +82,6 @@ DEFAULT_NATIVE_UPDATE_TIMEOUT_SECONDS = 300.0
 MAX_NATIVE_UPDATE_TIMEOUT_SECONDS = 3600.0
 NATIVE_UPDATE_TIMEOUT_ENV = "ITHZ_MCP_NATIVE_UPDATE_TIMEOUT_SECONDS"
 DEFAULT_NATIVE_UPDATE_DIRECT_REPACK_BYTES = 8_000_000
-
-
-class ArchiveWriteLockError(RuntimeError):
-    pass
 
 
 @dataclass(frozen=True)
@@ -210,7 +208,6 @@ def cleanup_native_plan_artifacts(project: Path) -> list[str]:
     project = project.resolve()
     removed: list[str] = []
     for rel in (
-        f"{ARCHIVE_NAME}.lock",
         f"{ARCHIVE_NAME}.auto_mixed_plan.json",
         "auto_mixed_plan_summary.md",
         "native_ithz_p9_auto_mixed_plan_matrix.csv",
@@ -1088,15 +1085,9 @@ def _native_subprocess_kwargs() -> dict[str, int]:
 
 
 def _run_native(args: list[str], native_exe: Path, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
-    try:
-        return subprocess.run([str(native_exe), *args], text=True, capture_output=True, check=False, cwd=str(cwd) if cwd else None, **_native_subprocess_kwargs())
-    except (FileNotFoundError, PermissionError, OSError) as exc:
-        return subprocess.CompletedProcess(
-            [str(native_exe), *args],
-            127,
-            "",
-            f"native_transport_unavailable: {type(exc).__name__}: {exc}",
-        )
+    result = _run_native_bytes(args, native_exe, cwd=cwd, timeout=_native_update_timeout_seconds())
+    return subprocess.CompletedProcess(result.args, result.returncode, result.stdout.decode("utf-8", "strict"),
+                                       result.stderr.decode("utf-8", "backslashreplace"))
 
 
 def _run_native_bytes(args: list[str], native_exe: Path, cwd: Path | None = None, timeout: float | None = None) -> subprocess.CompletedProcess[bytes]:
@@ -1157,100 +1148,62 @@ def _write_update_bytes_to_extracted_tree(extracted: Path, updates: dict[str, by
         target.write_bytes(data)
 
 
-def _update_archive_files_by_repack(
-    archive: Path,
-    updates: dict[str, bytes],
-    native_exe: Path,
-    verify: str,
-    archive_sha256_before: str,
-    fallback_reason: str,
-) -> dict[str, Any]:
-    with tempfile.TemporaryDirectory(prefix="ithz_mcp_update_repack_") as tmp:
-        tmp_root = Path(tmp)
-        extracted = tmp_root / "extracted"
-        new_archive = tmp_root / ARCHIVE_NAME
-        extract_result = _run_native_bytes(
-            ["--extract", str(archive), "--output", str(extracted), "--verify=safe"],
-            native_exe,
-            cwd=tmp_root,
-            timeout=_native_update_timeout_seconds(),
-        )
-        if extract_result.returncode != 0:
-            stdout = extract_result.stdout.decode("utf-8", errors="replace")
-            stderr = extract_result.stderr.decode("utf-8", errors="replace")
-            raise RuntimeError(stderr.strip() or stdout.strip() or "ithz-native extract fallback failed")
-        _write_update_bytes_to_extracted_tree(extracted, updates)
-        pack_result = _run_native_bytes(
-            ["--pack-folder", str(extracted), "--archive", str(new_archive), "--verify=" + verify],
-            native_exe,
-            cwd=tmp_root,
-            timeout=_native_update_timeout_seconds(),
-        )
-        stdout = pack_result.stdout.decode("utf-8", errors="replace")
-        stderr = pack_result.stderr.decode("utf-8", errors="replace")
-        if pack_result.returncode != 0:
-            raise RuntimeError(stderr.strip() or stdout.strip() or "ithz-native repack fallback failed")
-        os.replace(new_archive, archive)
-    values = _parse_native_kv(stdout)
-    return {
-        "paths": sorted(updates),
-        "update_count": len(updates),
-        "replaced_existing_count": len(updates),
-        "input_bytes": sum(len(data) for data in updates.values()),
-        "archive_sha256_before": archive_sha256_before,
-        "archive_sha256_after": sha256_file(archive),
-        "lock_acquired": True,
-        "precondition_checked": True,
+def _verify_candidate(path: Path, exe: Path) -> None:
+    result = _run_native_bytes(["--verify", str(path), "--verify=safe"], exe,
+                               timeout=_native_update_timeout_seconds())
+    if result.returncode or b"verify_ok=true" not in result.stdout.splitlines():
+        raise RuntimeError(f"archive_verification_failed:{result.returncode}")
+
+
+def _publish(archive: Path, staged: Path, before: str | None, exe: Path) -> dict[str, Any]:
+    receipt = publish(archive, staged, before, lambda p: _verify_candidate(p, exe))
+    generations.discard(archive)
+    return receipt
+
+
+def _finish_update(archive: Path, candidate: Path, before: str, updates: dict[str, bytes],
+                   result, exe: Path, fallback: str | None = None) -> dict[str, Any]:
+    if result.returncode:
+        raise RuntimeError(f"archive_encode_failed:{result.returncode}")
+    values = _parse_native_kv(result.stdout.decode("utf-8", "strict"))
+    if not fallback and int(values.get("update_count", "-1")) != len(updates):
+        raise RuntimeError("archive_update_count_mismatch")
+    receipt = {
+        "paths": sorted(updates), "update_count": len(updates),
+        "replaced_existing_count": int(values["replaced_existing_count"]) if "replaced_existing_count" in values else None,
+        "input_bytes": sum(len(b) for b in updates.values()),
         "semantic_plan_hash": values.get("semantic_plan_hash"),
         "container_bytes_hash": values.get("container_bytes_hash"),
-        "archive_bytes": int(values.get("archive_bytes", "0") or "0"),
-        "verify_mode": values.get("verify_mode"),
-        "update_mode": "extract_repack_fallback",
-        "fallback_reason": fallback_reason,
-        "raw_stdout": stdout,
+        "verify_mode": "safe", "update_mode": "extract_repack_fallback" if fallback else values.get("update_mode"),
+        "fallback_reason": fallback,
     }
+    receipt.update(_publish(archive, candidate, before, exe))
+    return receipt
+
+
+def _update_archive_files_by_repack(
+    archive: Path, updates: dict[str, bytes], native_exe: Path, verify: str,
+    archive_sha256_before: str, fallback_reason: str,
+) -> dict[str, Any]:
+    with stage(archive) as tmp:
+        extracted = tmp / "extracted"
+        candidate = tmp / ARCHIVE_NAME
+        with timed_phase("decode"):
+            result = _run_native_bytes(["--extract", str(archive.absolute()), "--output", str(extracted), "--verify=safe"],
+                                       native_exe, cwd=tmp, timeout=_native_update_timeout_seconds())
+        if result.returncode:
+            raise RuntimeError(f"archive_extract_failed:{result.returncode}")
+        _write_update_bytes_to_extracted_tree(extracted, updates)
+        with timed_phase("compression"):
+            result = _run_native_bytes(["--pack-folder", str(extracted), "--archive", str(candidate), "--verify=safe"],
+                                       native_exe, cwd=tmp, timeout=_native_update_timeout_seconds())
+        return _finish_update(archive, candidate, archive_sha256_before, updates, result, native_exe, fallback_reason)
 
 
 @contextmanager
 def _archive_write_lock(archive: Path, phase: str = "archive_write", wait_seconds: float | None = None):
-    lock = archive.with_name(archive.name + ".lock")
-    lock.parent.mkdir(parents=True, exist_ok=True)
-    if wait_seconds is None:
-        wait_seconds = _archive_lock_wait_seconds()
-    deadline = time.monotonic() + max(0.0, wait_seconds)
-    metadata = _archive_lock_metadata(archive, lock, phase, wait_seconds)
-    fd: int | None = None
-    try:
-        while True:
-            try:
-                fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.write(fd, dump_pretty(metadata).encode("utf-8"))
-                os.close(fd)
-                fd = None
-                yield lock
-                break
-            except FileExistsError as exc:
-                existing = _read_archive_lock(lock)
-                if _remove_stale_lock_if_safe(lock, existing):
-                    continue
-                if time.monotonic() >= deadline:
-                    detail = {
-                        "reason": "archive_write_lock_busy",
-                        "archive": str(archive),
-                        "lock": str(lock),
-                        "phase": phase,
-                        "wait_seconds": wait_seconds,
-                        "existing_lock": existing,
-                    }
-                    raise ArchiveWriteLockError("archive_write_lock_busy:" + dump_pretty(detail)) from exc
-                time.sleep(0.1)
-    finally:
-        if fd is not None:
-            os.close(fd)
-        try:
-            lock.unlink()
-        except FileNotFoundError:
-            pass
+    with writer(archive, _archive_lock_wait_seconds() if wait_seconds is None else wait_seconds) as guard:
+        yield guard
 
 
 def _native_update_timeout_seconds() -> float:
@@ -1283,103 +1236,6 @@ def _archive_lock_wait_seconds() -> float:
         return DEFAULT_ARCHIVE_LOCK_WAIT_SECONDS
 
 
-def _archive_lock_metadata(archive: Path, lock: Path, phase: str, wait_seconds: float) -> dict[str, Any]:
-    argv = " ".join(sys.argv[:6])
-    if redaction_block_reason(argv):
-        argv = "[redacted_command]"
-    return {
-        "schema": "ithz_mcp_archive_write_lock_v2",
-        "archive": str(archive),
-        "lock": str(lock),
-        "phase": phase,
-        "pid": os.getpid(),
-        "created_utc": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
-        "wait_seconds": wait_seconds,
-        "command": argv[:500],
-    }
-
-
-def _read_archive_lock(lock: Path) -> dict[str, Any]:
-    try:
-        text = lock.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        return {"schema": "ithz_mcp_archive_write_lock_unknown", "lock": str(lock), "read_error": str(exc)}
-    try:
-        loaded = json.loads(text)
-        if isinstance(loaded, dict):
-            return loaded
-    except json.JSONDecodeError:
-        pass
-    legacy: dict[str, Any] = {"schema": "ithz_mcp_archive_write_lock_legacy", "lock": str(lock), "raw": text[:1000]}
-    for line in text.splitlines():
-        if "=" in line:
-            key, value = line.split("=", 1)
-            legacy[key.strip()] = value.strip()
-    return legacy
-
-
-def _pid_is_running(pid: Any) -> bool | None:
-    try:
-        numeric = int(pid)
-    except (TypeError, ValueError):
-        return None
-    if numeric <= 0:
-        return None
-    if os.name == "nt":
-        try:
-            result = subprocess.run(
-                ["tasklist", "/FI", f"PID eq {numeric}", "/FO", "CSV", "/NH"],
-                text=True,
-                capture_output=True,
-                check=False,
-                timeout=2,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            return None
-        return str(numeric) in result.stdout
-    try:
-        os.kill(numeric, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return None
-
-
-def _lock_age_seconds(lock_info: dict[str, Any]) -> float | None:
-    created = lock_info.get("created_utc")
-    if not isinstance(created, str):
-        return None
-    try:
-        dt = datetime.fromisoformat(created.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return max(0.0, (datetime.now(timezone.utc) - dt.astimezone(timezone.utc)).total_seconds())
-
-
-def _remove_stale_lock_if_safe(lock: Path, lock_info: dict[str, Any]) -> bool:
-    raw = os.environ.get("ITHZ_MCP_ARCHIVE_LOCK_STALE_SECONDS", "1800")
-    try:
-        stale_after = max(0.0, float(raw))
-    except ValueError:
-        stale_after = 1800.0
-    age = _lock_age_seconds(lock_info)
-    if age is None or age < stale_after:
-        return False
-    running = _pid_is_running(lock_info.get("pid"))
-    if running is True:
-        return False
-    try:
-        lock.unlink()
-        return True
-    except OSError:
-        return False
-
-
 def native_version_info(native_exe: Path) -> dict[str, Any]:
     result = _run_native(["--version"], native_exe)
     if result.returncode != 0:
@@ -1408,28 +1264,29 @@ def build_native_archive(
     exe = locate_native_ithz(native_exe)
     archive = project_archive_path(project)
     with _archive_write_lock(archive, "build_native_archive"):
-        with tempfile.TemporaryDirectory(prefix="ithz_mcp_archive_") as tmp:
+        # Initialization is create-if-absent. Repeating it must not erase history.
+        if generation(archive) is not None:
+            _verify_candidate(archive, exe)
+            manifest = load_archive_manifest(project, str(exe))
+            return {**manifest, "archive": str(archive), "archive_bytes": archive.stat().st_size,
+                    "archive_sha256": sha256_file(archive), "native_exe": str(exe),
+                    "verified_safe": True, "created": False, "active_memory_zone": str(archive)}
+        # Keep the source dataset away from any project scanner.
+        with tempfile.TemporaryDirectory(prefix="ithz_mcp_archive_") as tmp, stage(archive) as staging:
             work = Path(tmp)
             manifest = _prepare_dataset(project, work, include_child_zones, index_mode, include_source_snapshot)
-            result = _run_native(["--pack-folder", str(work / "dataset"), "--archive", str(archive), "--verify=" + verify], exe, cwd=work)
-            if result.returncode != 0:
-                raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "ithz-native pack failed")
-    cleanup_native_plan_artifacts(project)
-    verify_result = _run_native(["--verify", str(archive), "--verify=safe"], exe)
-    if verify_result.returncode != 0:
-        raise RuntimeError(verify_result.stderr.strip() or verify_result.stdout.strip() or "ithz-native verify failed")
-    return {
-        "archive": str(archive),
-        "archive_bytes": archive.stat().st_size,
-        "archive_sha256": sha256_file(archive),
-        "native_exe": str(exe),
-        "verified_safe": True,
-        "active_memory_zone": str(archive.resolve()),
-        "child_zones_included": bool(include_child_zones),
-        **manifest,
-    }
+            candidate = staging / ARCHIVE_NAME
+            result = _run_native_bytes(["--pack-folder", str(work / "dataset"), "--archive", str(candidate), "--verify=safe"],
+                                       exe, cwd=staging, timeout=_native_update_timeout_seconds())
+            if result.returncode:
+                raise RuntimeError(f"archive_creation_failed:{result.returncode}")
+            receipt = _publish(archive, candidate, None, exe)
+        return {**manifest, **receipt, "archive": str(archive), "archive_sha256": receipt["archive_sha256_after"],
+                "native_exe": str(exe), "verified_safe": True, "created": True,
+                "active_memory_zone": str(archive), "child_zones_included": bool(include_child_zones)}
 
 
+@generations.consistent
 def extract_native_archive(project: Path, native_exe: str | None = None) -> tuple[Path, tempfile.TemporaryDirectory[str]]:
     project = project.resolve()
     archive = project_archive_path(project)
@@ -1438,132 +1295,66 @@ def extract_native_archive(project: Path, native_exe: str | None = None) -> tupl
     exe = locate_native_ithz(native_exe)
     tmp = tempfile.TemporaryDirectory(prefix="ithz_mcp_read_")
     out = Path(tmp.name) / "extract"
-    result = _run_native(["--extract", str(archive), "--output", str(out)], exe)
+    result = _run_native(["--extract", str(generations.view(archive, exe).path), "--output", str(out)], exe)
     if result.returncode != 0:
         tmp.cleanup()
         raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "ithz-native extract failed")
     return out, tmp
 
 
+@generations.consistent
 def extract_archive_file_bytes(project: Path, archive_inner_path: str, native_exe: str | None = None) -> bytes:
-    project = project.resolve()
+    return generations.view(project_archive_path(project), locate_native_ithz(native_exe)).read(archive_inner_path)
+
+
+def update_archive_file_bytes(project: Path, archive_inner_path: str, data: bytes, native_exe: str | None = None,
+                              verify: str = "safe", expected_archive_sha256: str | None = None) -> dict[str, Any]:
+    receipt = update_archive_files_bytes(project, {archive_inner_path: data}, native_exe, verify, expected_archive_sha256)
+    return {**receipt, "path": archive_inner_path, "input_sha256": hashlib.sha256(data).hexdigest()}
+
+
+def update_archive_files_bytes(project: Path, updates: dict[str, bytes], native_exe: str | None = None,
+                               verify: str = "safe", expected_archive_sha256: str | None = None) -> dict[str, Any]:
     archive = project_archive_path(project)
-    if not archive.exists():
-        raise FileNotFoundError(f"{archive} does not exist; run init-native-archive-memory first")
+    if not updates:
+        raise ValueError("archive update is empty")
+    keys = set()
+    for name, data in updates.items():
+        validate_archive_path(name)
+        if not isinstance(data, bytes) or name.casefold() in keys:
+            raise ValueError("invalid or duplicate archive entry")
+        keys.add(name.casefold())
     exe = locate_native_ithz(native_exe)
-    result = _run_native_bytes(["--extract-file", str(archive), "--path", archive_inner_path, "--output", "-"], exe)
-    if result.returncode != 0:
-        detail = result.stderr.decode("utf-8", errors="replace") or result.stdout.decode("utf-8", errors="replace")
-        raise RuntimeError(detail.strip() or f"ithz-native extract-file stdout failed for {archive_inner_path}")
-    return result.stdout
-
-
-def update_archive_file_bytes(project: Path, archive_inner_path: str, data: bytes, native_exe: str | None = None, verify: str = "safe", expected_archive_sha256: str | None = None) -> dict[str, Any]:
-    project = project.resolve()
-    archive = project_archive_path(project)
-    if not archive.exists():
-        raise FileNotFoundError(f"{archive} does not exist; run init-native-archive-memory first")
-    exe = locate_native_ithz(native_exe)
-    with _archive_write_lock(archive, f"update_archive_file:{archive_inner_path}"):
-        archive_sha256_before = sha256_file(archive)
-        if expected_archive_sha256 is not None and archive_sha256_before != expected_archive_sha256:
-            raise RuntimeError("archive hash precondition failed")
-        with tempfile.TemporaryDirectory(prefix="ithz_mcp_update_") as tmp:
-            result = _run_native_stdin(
-                ["--update-file", str(archive), "--path", archive_inner_path, "--input", "-", "--verify=" + verify],
-                exe,
-                data,
-                cwd=Path(tmp),
-            )
-    stdout = result.stdout.decode("utf-8", errors="replace")
-    stderr = result.stderr.decode("utf-8", errors="replace")
-    if result.returncode != 0:
-        raise RuntimeError(stderr.strip() or stdout.strip() or f"ithz-native update-file failed for {archive_inner_path}")
-    cleanup_native_plan_artifacts(project)
-    values = _parse_native_kv(stdout)
-    return {
-        "path": archive_inner_path,
-        "input_bytes": len(data),
-        "archive_sha256_before": archive_sha256_before,
-        "archive_sha256_after": sha256_file(archive),
-        "lock_acquired": True,
-        "precondition_checked": expected_archive_sha256 is not None,
-        "input_sha256": values.get("input_sha256"),
-        "semantic_plan_hash": values.get("semantic_plan_hash"),
-        "container_bytes_hash": values.get("container_bytes_hash"),
-        "archive_bytes": int(values.get("archive_bytes", "0") or "0"),
-        "verify_mode": values.get("verify_mode"),
-        "update_mode": values.get("update_mode"),
-        "raw_stdout": stdout,
-    }
-
-
-def update_archive_files_bytes(project: Path, updates: dict[str, bytes], native_exe: str | None = None, verify: str = "safe", expected_archive_sha256: str | None = None) -> dict[str, Any]:
-    project = project.resolve()
-    archive = project_archive_path(project)
-    if not archive.exists():
-        raise FileNotFoundError(f"{archive} does not exist; run init-native-archive-memory first")
-    exe = locate_native_ithz(native_exe)
-    payload = {
-        "updates": [
-            {"path": path, "data_base64": base64.b64encode(data).decode("ascii")}
-            for path, data in sorted(updates.items())
-        ]
-    }
     with _archive_write_lock(archive, "update_archive_files_bytes"):
-        archive_sha256_before = sha256_file(archive)
-        if expected_archive_sha256 is not None and archive_sha256_before != expected_archive_sha256:
-            raise RuntimeError("archive hash precondition failed")
-        input_bytes = sum(len(data) for data in updates.values())
-        if input_bytes >= DEFAULT_NATIVE_UPDATE_DIRECT_REPACK_BYTES:
-            return _update_archive_files_by_repack(
-                archive,
-                updates,
-                exe,
-                verify,
-                archive_sha256_before,
-                "large_update_payload",
-            )
-        with tempfile.TemporaryDirectory(prefix="ithz_mcp_update_") as tmp:
-            payload_path = Path(tmp) / "updates.json"
-            payload_path.write_bytes(dump_pretty(payload).encode("utf-8"))
-            result = _run_native_bytes(
-                ["--update-files", str(archive), "--input", str(payload_path), "--verify=" + verify],
-                exe,
-                cwd=Path(tmp),
-                timeout=_native_update_timeout_seconds(),
-            )
+        before = generation(archive)
+        if before is None:
+            raise FileNotFoundError("missing archive")
+        if expected_archive_sha256 is not None and before != expected_archive_sha256:
+            raise GenerationConflict("archive hash precondition failed")
+        total = sum(len(data) for data in updates.values())
+        if total >= DEFAULT_NATIVE_UPDATE_DIRECT_REPACK_BYTES and not generations.bulk_supported(exe):
+            return _update_archive_files_by_repack(archive, updates, exe, verify, before, "large_update_payload")
+        with stage(archive) as tmp:
+            with timed_phase("prepare"):
+                candidate = tmp / ARCHIVE_NAME
+                shutil.copyfile(archive, candidate)
+                check_generation(candidate, before)
+                payload = tmp / "updates.json"
+                with payload.open("wb") as stream:
+                    stream.write(b'{"updates":[')
+                    for i, (name, data) in enumerate(sorted(updates.items())):
+                        if i:
+                            stream.write(b",")
+                        stream.write(dumps({"path": name, "data_base64": base64.b64encode(data).decode("ascii")}).encode("utf-8"))
+                    stream.write(b"]}")
+            with timed_phase("decode_compress_and_verify"):
+                result = _run_native_bytes(["--update-files", str(candidate), "--input", str(payload), "--verify=safe"],
+                                           exe, cwd=tmp, timeout=_native_update_timeout_seconds())
             if result.returncode == 124:
-                return _update_archive_files_by_repack(
-                    archive,
-                    updates,
-                exe,
-                verify,
-                archive_sha256_before,
-                "native_update_files_timeout",
-            )
-    stdout = result.stdout.decode("utf-8", errors="replace")
-    stderr = result.stderr.decode("utf-8", errors="replace")
-    if result.returncode != 0:
-        raise RuntimeError(stderr.strip() or stdout.strip() or "ithz-native update-files failed")
-    cleanup_native_plan_artifacts(project)
-    values = _parse_native_kv(stdout)
-    return {
-        "paths": sorted(updates),
-        "update_count": int(values.get("update_count", "0") or "0"),
-        "replaced_existing_count": int(values.get("replaced_existing_count", "0") or "0"),
-        "input_bytes": sum(len(data) for data in updates.values()),
-        "archive_sha256_before": archive_sha256_before,
-        "archive_sha256_after": sha256_file(archive),
-        "lock_acquired": True,
-        "precondition_checked": expected_archive_sha256 is not None,
-        "semantic_plan_hash": values.get("semantic_plan_hash"),
-        "container_bytes_hash": values.get("container_bytes_hash"),
-        "archive_bytes": int(values.get("archive_bytes", "0") or "0"),
-        "verify_mode": values.get("verify_mode"),
-        "update_mode": values.get("update_mode"),
-        "raw_stdout": stdout,
-    }
+                # The killed child could have changed its candidate. Never reuse it.
+                check_generation(archive, before)
+                return _update_archive_files_by_repack(archive, updates, exe, verify, before, "native_update_files_timeout")
+            return _finish_update(archive, candidate, before, updates, result, exe)
 
 
 def _load_archive_json_optional(project: Path, archive_inner_path: str, default: Any, native_exe: str | None = None) -> Any:
@@ -1582,7 +1373,7 @@ def _load_archive_jsonl_optional(project: Path, archive_inner_path: str, native_
         if "path not found" in str(exc):
             return []
         raise
-    return [sanitize_json_value(json.loads(line)) for line in data.decode("utf-8-sig").splitlines() if line.strip()]
+    return history.rows(data)
 
 
 def _relationship_between(active_root: Path, target_root: Path) -> str:
@@ -1615,6 +1406,7 @@ def _linked_zones_document(project: Path, native_exe: str | None = None) -> dict
     return doc
 
 
+@generations.consistent
 def archive_link_zone(
     project: Path,
     name: str,
@@ -1634,7 +1426,7 @@ def archive_link_zone(
         raise FileNotFoundError(f"target memory zone archive does not exist: {target_archive}")
     rel = _relationship_between(active_root, target_root) if relationship == "auto" else relationship
     exe = locate_native_ithz(native_exe)
-    current_hash = sha256_file(project_archive_path(active_root))
+    current_hash = generations.view(project_archive_path(active_root), exe).sha
     doc = _linked_zones_document(active_root, str(exe))
     zones = [z for z in doc.get("zones", []) if z.get("name") != name]
     target_status = native_archive_status(target_root, str(exe), "current")
@@ -1663,6 +1455,7 @@ def archive_link_zone(
     return {"linked": True, "active_memory_zone": active_zone.active_memory_zone, "zone": entry, "linked_zone_hash": doc["linked_zone_hash"], "update": update}
 
 
+@generations.consistent
 def archive_zone_status(project: Path, native_exe: str | None = None, memory_zone: str = "nearest", memory_zone_path: str | None = None) -> dict[str, Any]:
     status = native_archive_status(project, native_exe, memory_zone, memory_zone_path)
     if not status.get("exists"):
@@ -1679,6 +1472,7 @@ def archive_zone_status(project: Path, native_exe: str | None = None, memory_zon
     return status
 
 
+@generations.consistent
 def archive_cross_zone_context_pack(
     project: Path,
     query: str,
@@ -1744,6 +1538,7 @@ def archive_cross_zone_context_pack(
     }
 
 
+@generations.consistent
 def archive_record_cross_zone_event(
     project: Path,
     target_zone: str,
@@ -1757,7 +1552,7 @@ def archive_record_cross_zone_event(
     if not project_archive_path(active_root).exists():
         build_native_archive(active_root, native_exe)
     exe = locate_native_ithz(native_exe)
-    current_hash = sha256_file(project_archive_path(active_root))
+    current_hash = generations.view(project_archive_path(active_root), exe).sha
     linked = _linked_zones_document(active_root, str(exe))
     target = next((z for z in linked.get("zones", []) if z.get("name") == target_zone), None)
     rows = _load_archive_jsonl_optional(active_root, "zones/cross_zone_events.jsonl", str(exe))
@@ -1790,8 +1585,10 @@ def _memory_events(project: Path, native_exe: str | None = None) -> list[dict[st
 def _snapshot_index(project: Path, native_exe: str | None = None) -> dict[str, Any]:
     default = {"schema": "ithz_mcp_snapshot_index_v1", "snapshots": []}
     doc = _load_archive_json_optional(project, SNAPSHOT_INDEX_PATH, default, native_exe)
-    if not isinstance(doc, dict):
-        return default
+    if (not isinstance(doc, dict) or doc.get("schema") != "ithz_mcp_snapshot_index_v1"
+            or not isinstance(doc.get("snapshots"), list)
+            or (doc["snapshots"] and doc.get("snapshot_index_hash") != stable_json_hash({"snapshots": doc["snapshots"]}))):
+        raise ValueError("invalid_snapshot_index")
     doc.setdefault("schema", "ithz_mcp_snapshot_index_v1")
     doc.setdefault("snapshots", [])
     return doc
@@ -2011,7 +1808,6 @@ def _active_events(events: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], 
         elif isinstance(value, list):
             targets = [str(item).strip() for item in value if isinstance(item, str) and item.strip()]
         metadata = event.get("metadata", {}) if isinstance(event.get("metadata"), dict) else {}
-        receipts = metadata.get("supersession_receipts", [])
         for target_id in targets:
             target = by_id.get(target_id, {})
             target_metadata = target.get("metadata", {}) if isinstance(target, dict) and isinstance(target.get("metadata"), dict) else {}
@@ -2279,10 +2075,12 @@ def _layer_update_bytes(
     events: list[dict[str, Any]],
     prompt_rows: list[dict[str, Any]] | None = None,
     commit_start_index: int | None = None,
+    layers: dict | None = None,
 ) -> dict[str, bytes]:
-    layers = _derive_layered_indexes(events, prompt_rows)
+    if layers is None:
+        layers = _derive_layered_indexes(events, prompt_rows)
     updates: dict[str, bytes] = {
-        EVENT_LOG_PATH: _jsonl_bytes(events),
+        EVENT_LOG_PATH: _jsonl_bytes(events) if commit_start_index is None else b"",
         DECISION_LOG_PATH: _jsonl_bytes(layers["decisions"]),
         CONTEXT_COMMIT_INDEX_PATH: dump_pretty(layers["commit_index"]).encode("utf-8"),
         REF_HEAD_PATH: _text_bytes(layers["head"]),
@@ -2332,7 +2130,7 @@ def _validate_append_only_events(events: list[dict[str, Any]]) -> list[str]:
     errors: list[str] = []
     seen: dict[str, str] = {}
     by_id = {str(event.get("event_id", "")): event for event in events}
-    for event in events:
+    for position, event in enumerate(events, 1):
         event_id = event.get("event_id")
         if not isinstance(event_id, str) or not event_id:
             errors.append("missing_event_id")
@@ -2340,6 +2138,8 @@ def _validate_append_only_events(events: list[dict[str, Any]]) -> list[str]:
         semantic_hash = event.get("semantic_event_hash")
         if event_id in seen:
             errors.append(f"duplicate_event_id_conflict:{event_id}")
+        if "schema" in event:
+            errors.extend(f"{reason}:{event_id}" for reason in history.event_errors(event, position, seen))
         seen[event_id] = str(semantic_hash)
         text = event.get("text")
         if isinstance(text, str) and redaction_block_reason(text):
@@ -2368,7 +2168,9 @@ def _secret_like_payload_paths(value: Any, path: str = "$") -> list[str]:
 
 
 def _validate_new_event_payload(event: dict[str, Any], source_events: list[dict[str, Any]] | None = None) -> None:
-    _typed_memory_envelope(event, {str(row.get("event_id", "")): row for row in source_events} if source_events is not None else None)
+    history.strict_value(event)
+    if "memory_record" in (event.get("metadata") or {}):
+        _typed_memory_envelope(event, {str(row.get("event_id", "")): row for row in source_events} if source_events is not None else None)
     paths = _secret_like_payload_paths(
         {
             "kind": event.get("kind"),
@@ -2394,10 +2196,15 @@ def archive_append_event(
     memory_zone_path: str | None = None,
     include_git: bool = False,
     metadata: dict[str, Any] | None = None,
+    operation_id: str | None = None,
+    expected_archive_sha256: str | None = None,
+    supersedes: str | list[str] | None = None,
 ) -> dict[str, Any]:
     spec: dict[str, Any] = {"kind": kind, "text": text, "source": source, "tags": sorted(tags or [])}
     if metadata:
         spec["metadata"] = metadata
+    if supersedes is not None:
+        spec["supersedes"] = supersedes
     result = archive_append_events(
         project,
         [spec],
@@ -2405,9 +2212,13 @@ def archive_append_event(
         memory_zone,
         memory_zone_path,
         include_git,
+        operation_id=operation_id,
+        expected_archive_sha256=expected_archive_sha256,
     )
     return {
-        "appended": True,
+        "appended": result["appended"],
+        "operation_id": result["operation_id"],
+        "replayed": result["replayed"],
         "active_memory_zone": result["active_memory_zone"],
         "event": result["events"][-1],
         "event_count": result["event_count"],
@@ -2418,6 +2229,7 @@ def archive_append_event(
     }
 
 
+@generations.consistent
 def archive_append_memory_record(
     project: Path,
     record: dict[str, Any],
@@ -2440,7 +2252,7 @@ def archive_append_memory_record(
     if not project_archive_path(active_root).exists():
         build_native_archive(active_root, native_exe)
     exe = locate_native_ithz(native_exe)
-    evidence_archive_hash = sha256_file(project_archive_path(active_root))
+    evidence_archive_hash = generations.view(project_archive_path(active_root), exe).sha
     events = _memory_events(active_root, str(exe))
     available_event_ids = {
         str(event.get("event_id")) for event in events if isinstance(event.get("event_id"), str)
@@ -2539,6 +2351,16 @@ def archive_append_memory_record(
     }
 
 
+def _check_history(project: Path, exe: str, events: list[dict], manifest: dict, raw: bytes | None = None):
+    errors = _validate_append_only_events(events)
+    if errors:
+        raise ValueError("append_only_event_log_invalid:" + ",".join(errors[:12]))
+    if raw is None:
+        raw = extract_archive_file_bytes(project, EVENT_LOG_PATH, exe)
+    return history.validate_manifest(manifest, events, raw)
+
+
+@generations.consistent
 def archive_append_events(
     project: Path,
     event_specs: list[dict[str, Any]],
@@ -2549,9 +2371,22 @@ def archive_append_events(
     extra_updates: dict[str, bytes] | None = None,
     manifest_extra: dict[str, Any] | None = None,
     expected_archive_sha256: str | None = None,
+    operation_id: str | None = None,
 ) -> dict[str, Any]:
     if not event_specs:
         raise ValueError("at_least_one_event_required")
+    history.strict_value(event_specs)
+    history.strict_value(manifest_extra)
+    if extra_updates and expected_archive_sha256 is None:
+        raise ValueError("precomputed_updates_require_generation")
+    if any(not (p.startswith(("instructions/", "workflows/")) or p in (PROMPT_LOG_PATH, PROMPT_SUMMARY_INDEX_PATH))
+           for p in (extra_updates or {})):
+        raise ValueError("protected_archive_layer")
+    if any(not k.startswith(("workflow_", "prompt_", "agent_history_", "durable_instruction_", "instruction_"))
+           for k in (manifest_extra or {})):
+        raise ValueError("protected_manifest_field")
+    oid = history.operation_id(operation_id)
+    request_hash = history.request_digest(event_specs, extra_updates, manifest_extra, include_git)
     active_zone = resolve_memory_zone(project, memory_zone, memory_zone_path)
     active_root = Path(active_zone.active_root)
     if not project_archive_path(active_root).exists():
@@ -2559,16 +2394,36 @@ def archive_append_events(
     exe = locate_native_ithz(native_exe)
     git = _archive_safe_git_metadata(git_status(active_root)) if include_git else None
     last_error: RuntimeError | None = None
-    for attempt in range(2):
-        current_hash = sha256_file(project_archive_path(active_root))
+    path = project_archive_path(active_root)
+    for attempt in range(8):
+        info = current_operation()
+        if info is not None:
+            info.update(attempt=attempt+1, operation_id_hash=history.digest_id(oid))
+        pinned = generations.view(path, exe)
+        current_hash = pinned.sha
+        raw_log = pinned.read(EVENT_LOG_PATH)
+        with timed_phase("load_events"):
+            events = history.rows(raw_log)
+        manifest = _load_archive_json(active_root, "manifest.json", str(exe))
+        with timed_phase("verify_history"):
+            known = _check_history(active_root, str(exe), events, manifest, raw_log)
+        previous = known.get(history.digest_id(oid))
+        if previous is not None:
+            if previous["request_hash"] != request_hash:
+                raise history.OperationConflict("operation_id_content_conflict")
+            return {"appended": False, "appended_count": 0, "replayed": True, "operation_id": oid,
+                    "active_memory_zone": active_zone.active_memory_zone, "event_count": len(events),
+                    "events": events[previous["first"]-1:previous["last"]],
+                    "current_index_hash": manifest.get("current_index_hash"),
+                    "memory_synthesis_hash": manifest.get("memory_synthesis_hash"),
+                    "project_ledger_hash": manifest.get("project_ledger_hash"),
+                    "update": {"status": "replayed", "operation_hash": previous["hash"],
+                               "archive_sha256_before": current_hash, "archive_sha256_after": current_hash}}
         if expected_archive_sha256 is not None and current_hash != expected_archive_sha256:
-            raise RuntimeError("archive evidence precondition failed; candidate must be revalidated")
-        events = _memory_events(active_root, str(exe))
-        before_errors = _validate_append_only_events(events)
-        if before_errors:
-            raise ValueError("append_only_event_log_invalid:" + ",".join(before_errors))
+            raise GenerationConflict("archive evidence precondition failed; candidate must be revalidated")
         event_count_before = len(events)
         appended: list[dict[str, Any]] = []
+        prior_ids = {row["event_id"] for row in events}
         for spec in event_specs:
             spec = sanitize_json_value(spec)
             kind = sanitize_text(str(spec.get("kind", "note")))
@@ -2595,26 +2450,27 @@ def archive_append_events(
             if git is not None:
                 event["git"] = git
             _validate_new_event_payload(event, events)
-            event["semantic_event_hash"] = stable_json_hash(
-                {
-                    "kind": kind,
-                    "source": source,
-                    "tags": tags,
-                    "text": text,
-                        "metadata": sanitize_json_value(metadata) if isinstance(metadata, dict) else None,
-                    "git": {
-                        k: git.get(k) for k in ("available", "git_branch", "git_commit_hash", "git_commit_subject")
-                    } if isinstance(git, dict) else None,
-                }
-            )
+            event["semantic_event_hash"] = history.content_hash(event)
+            errors = history.event_errors(event, len(events)+1, prior_ids)
+            if errors:
+                raise ValueError(",".join(errors))
+            prior_ids.add(event_id)
             events.append(event)
             appended.append(event)
         prompt_rows = _load_archive_jsonl_optional(active_root, PROMPT_LOG_PATH, str(exe))
-        layers = _derive_layered_indexes(events, prompt_rows)
+        if extra_updates and PROMPT_LOG_PATH in extra_updates:
+            proposed = history.rows(extra_updates[PROMPT_LOG_PATH])
+            if proposed[:len(prompt_rows)] != prompt_rows:
+                raise ValueError("prompt_log_prefix_mismatch")
+            extra_updates = dict(extra_updates)
+            extra_updates[PROMPT_LOG_PATH] = history.append_bytes(pinned.read(PROMPT_LOG_PATH), _jsonl_bytes(proposed[len(prompt_rows):]))
+            prompt_rows = proposed
+            extra_updates.pop(PROMPT_SUMMARY_INDEX_PATH, None)
+        with timed_phase("derive_indexes"):
+            layers = _derive_layered_indexes(events, prompt_rows)
         index = layers["current_index"]
         synthesis = layers["memory_synthesis"]
         ledger_summary = layers["project_ledger"]["summary"]
-        manifest = _load_archive_json(active_root, "manifest.json", str(exe))
         manifest["memory_event_count"] = len(events)
         manifest["current_index_hash"] = index["current_index_hash"]
         manifest["memory_synthesis_hash"] = synthesis["memory_synthesis_hash"]
@@ -2655,19 +2511,26 @@ def archive_append_events(
                 "manifest_extra": manifest_extra or {},
             }
         )
-        updates = _layer_update_bytes(events, prompt_rows, commit_start_index=event_count_before + 1)
+        updates = _layer_update_bytes(events, prompt_rows, commit_start_index=event_count_before + 1, layers=layers)
+        updates[EVENT_LOG_PATH] = history.append_bytes(raw_log, _jsonl_bytes(appended))
+        op = history.record(manifest, oid, request_hash, current_hash, events, updates[EVENT_LOG_PATH], appended)
         if extra_updates:
             updates.update(extra_updates)
         updates["manifest.json"] = dump_pretty(manifest).encode("utf-8")
         try:
             update = update_archive_files_bytes(active_root, updates, str(exe), "safe", current_hash)
-        except RuntimeError as exc:
+        except GenerationConflict as exc:
             last_error = exc
-            if "archive hash precondition failed" in str(exc) and attempt == 0 and expected_archive_sha256 is None:
-                continue
-            raise
+            if expected_archive_sha256 is not None or extra_updates or attempt == 7:
+                raise
+            generations.discard(path)
+            time.sleep(min(.002 * 2**attempt, .125))
+            continue
+        update["operation_hash"] = op["hash"]
         return sanitize_json_value({
             "appended": True,
+            "replayed": False,
+            "operation_id": oid,
             "active_memory_zone": active_zone.active_memory_zone,
             "events": appended,
             "appended_count": len(appended),
@@ -2680,6 +2543,7 @@ def archive_append_events(
     raise last_error or RuntimeError("archive append failed")
 
 
+@generations.consistent
 def archive_memory_index_status(project: Path, native_exe: str | None = None, memory_zone: str = "nearest", memory_zone_path: str | None = None) -> dict[str, Any]:
     status = archive_zone_status(project, native_exe, memory_zone, memory_zone_path)
     if not status.get("exists"):
@@ -2696,12 +2560,21 @@ def archive_memory_index_status(project: Path, native_exe: str | None = None, me
     stored_ledger = _load_archive_json_optional(active_root, PROJECT_LEDGER_SUMMARY_PATH, {}, str(exe))
     snapshots = _snapshot_index(active_root, str(exe)).get("snapshots", [])
     errors = _validate_append_only_events(events)
+    manifest = load_archive_manifest(active_root, str(exe))
+    try:
+        history.validate_manifest(manifest, events, extract_archive_file_bytes(active_root, EVENT_LOG_PATH, str(exe)))
+    except ValueError as exc:
+        errors.append(str(exc))
+    for label, obj in (("current_index_hash", stored), ("memory_synthesis_hash", stored_synthesis),
+                       ("project_ledger_hash", stored_ledger)):
+        if label in manifest and (not isinstance(obj, dict) or obj.get(label) != manifest[label]):
+            errors.append("manifest_projection_mismatch:" + label)
     ledger_event_kinds = {"claim", "blocked_claim", "replication_pack", "reviewer_note"}
     has_ledger_events = any(str(event.get("kind", "")) in ledger_event_kinds for event in events)
     project_ledger_layer_present = isinstance(stored_ledger, dict) and bool(stored_ledger.get("project_ledger_hash"))
     project_ledger_valid = (
         bool(project_ledger_layer_present)
-        and stored_ledger.get("project_ledger_hash") == derived_ledger["summary"]["project_ledger_hash"]
+        and stored_ledger == derived_ledger["summary"]
     ) or (not project_ledger_layer_present and not has_ledger_events)
     return {
         **status,
@@ -2710,10 +2583,10 @@ def archive_memory_index_status(project: Path, native_exe: str | None = None, me
         "latest_by_kind": derived["latest_by_kind"],
         "derived_current_index_hash": derived["current_index_hash"],
         "stored_current_index_hash": stored.get("current_index_hash") if isinstance(stored, dict) else None,
-        "index_valid": isinstance(stored, dict) and stored.get("current_index_hash") == derived["current_index_hash"],
+        "index_valid": stored == derived,
         "derived_memory_synthesis_hash": derived_synthesis["memory_synthesis_hash"],
         "stored_memory_synthesis_hash": stored_synthesis.get("memory_synthesis_hash") if isinstance(stored_synthesis, dict) else None,
-        "memory_synthesis_valid": isinstance(stored_synthesis, dict) and stored_synthesis.get("memory_synthesis_hash") == derived_synthesis["memory_synthesis_hash"],
+        "memory_synthesis_valid": stored_synthesis == derived_synthesis,
         "derived_project_ledger_hash": derived_ledger["summary"]["project_ledger_hash"],
         "stored_project_ledger_hash": stored_ledger.get("project_ledger_hash") if isinstance(stored_ledger, dict) else None,
         "project_ledger_layer_present": project_ledger_layer_present,
@@ -2738,13 +2611,14 @@ def archive_memory_index_status(project: Path, native_exe: str | None = None, me
     }
 
 
+@generations.consistent
 def archive_rebuild_derived_indexes(project: Path, native_exe: str | None = None, memory_zone: str = "nearest", memory_zone_path: str | None = None) -> dict[str, Any]:
     active_zone = resolve_memory_zone(project, memory_zone, memory_zone_path)
     active_root = Path(active_zone.active_root)
     if not project_archive_path(active_root).exists():
         raise FileNotFoundError(f"{project_archive_path(active_root)} does not exist")
     exe = locate_native_ithz(native_exe)
-    current_hash = sha256_file(project_archive_path(active_root))
+    current_hash = generations.view(project_archive_path(active_root), exe).sha
     events = _memory_events(active_root, str(exe))
     errors = _validate_append_only_events(events)
     if errors:
@@ -2765,7 +2639,9 @@ def archive_rebuild_derived_indexes(project: Path, native_exe: str | None = None
     manifest.setdefault("memory_layers", {})["project_ledger"] = PROJECT_LEDGER_SUMMARY_PATH
     manifest.setdefault("memory_layers", {})["replication"] = "replication/"
     manifest.setdefault("memory_layers", {})["review"] = "review/"
+    _check_history(active_root, str(exe), events, manifest)
     updates = _layer_update_bytes(events, prompt_rows)
+    updates.pop(EVENT_LOG_PATH)
     updates["manifest.json"] = dump_pretty(manifest).encode("utf-8")
     update = update_archive_files_bytes(
         active_root,
@@ -2784,13 +2660,14 @@ def archive_rebuild_derived_indexes(project: Path, native_exe: str | None = None
     }
 
 
+@generations.consistent
 def archive_compile_memory_synthesis(project: Path, native_exe: str | None = None, memory_zone: str = "nearest", memory_zone_path: str | None = None) -> dict[str, Any]:
     active_zone = resolve_memory_zone(project, memory_zone, memory_zone_path)
     active_root = Path(active_zone.active_root)
     if not project_archive_path(active_root).exists():
         raise FileNotFoundError(f"{project_archive_path(active_root)} does not exist")
     exe = locate_native_ithz(native_exe)
-    current_hash = sha256_file(project_archive_path(active_root))
+    current_hash = generations.view(project_archive_path(active_root), exe).sha
     events = _memory_events(active_root, str(exe))
     errors = _validate_append_only_events(events)
     if errors:
@@ -2798,6 +2675,7 @@ def archive_compile_memory_synthesis(project: Path, native_exe: str | None = Non
     prompt_rows = _load_archive_jsonl_optional(active_root, PROMPT_LOG_PATH, str(exe))
     synthesis = _derive_memory_synthesis(events, prompt_rows)
     manifest = _load_archive_json(active_root, "manifest.json", str(exe))
+    _check_history(active_root, str(exe), events, manifest)
     manifest["memory_synthesis_hash"] = synthesis["memory_synthesis_hash"]
     manifest.setdefault("memory_layers", {})["memory_synthesis"] = MEMORY_SYNTHESIS_PATH
     manifest.setdefault("memory_layers", {})["claims"] = "claims/"
@@ -2842,6 +2720,7 @@ def _snapshot_auto_max_archive_bytes() -> int:
         return DEFAULT_SNAPSHOT_AUTO_MAX_ARCHIVE_BYTES
 
 
+@generations.consistent
 def archive_create_snapshot(
     project: Path,
     label: str = "manual",
@@ -2878,7 +2757,7 @@ def archive_create_snapshot(
     elif mode != "full":
         raise ValueError("unsupported_snapshot_mode")
     exe = locate_native_ithz(native_exe)
-    current_hash = sha256_file(archive)
+    current_hash = generations.view(archive, exe).sha
     events = _memory_events(active_root, str(exe))
     prompt_rows = _load_archive_jsonl_optional(active_root, PROMPT_LOG_PATH, str(exe))
     layers = _derive_layered_indexes(events, prompt_rows)
@@ -2906,7 +2785,9 @@ def archive_create_snapshot(
     manifest["latest_snapshot_id"] = snapshot_id
     manifest["current_index_hash"] = index["current_index_hash"]
     manifest["memory_synthesis_hash"] = synthesis["memory_synthesis_hash"]
+    _check_history(active_root, str(exe), events, manifest)
     updates = _layer_update_bytes(events, prompt_rows)
+    updates.pop(EVENT_LOG_PATH)
     updates.update(
         {
             f"snapshots/{snapshot_id}.json": dump_pretty(snapshot).encode("utf-8"),
@@ -2983,9 +2864,10 @@ def _search_memory_index(project: Path, query: str, limit: int, native_exe: str 
 
 def _load_archive_json(project: Path, archive_inner_path: str, native_exe: str | None = None) -> Any:
     data = extract_archive_file_bytes(project, archive_inner_path, native_exe)
-    return sanitize_json_value(json.loads(data.decode("utf-8-sig")))
+    return history.loads(data)
 
 
+@generations.consistent
 def load_archive_payload(project: Path, native_exe: str | None = None) -> dict[str, Any]:
     manifest = _load_archive_json(project, "manifest.json", native_exe)
     index = _load_archive_json(project, "index.json", native_exe)
@@ -3006,6 +2888,7 @@ def load_archive_source_search_index(project: Path, native_exe: str | None = Non
         raise
 
 
+@generations.consistent
 def native_archive_status(project: Path, native_exe: str | None = None, memory_zone: str = "nearest", memory_zone_path: str | None = None) -> dict[str, Any]:
     zone = resolve_memory_zone(project, memory_zone, memory_zone_path)
     project = Path(zone.active_root)
@@ -3028,7 +2911,8 @@ def native_archive_status(project: Path, native_exe: str | None = None, memory_z
             "native_cpu_avx2_supported": selection.cpu_avx2_supported,
             "native_version": version,
         }
-    result = _run_native(["--verify", str(archive), "--verify=safe"], exe)
+    pinned = generations.view(archive, exe)
+    pinned.verify()
     manifest = load_archive_manifest(project, str(exe))
     return {
         "project": str(project),
@@ -3037,15 +2921,15 @@ def native_archive_status(project: Path, native_exe: str | None = None, memory_z
         "memory_zone": asdict(zone),
         "archive": str(archive),
         "exists": True,
-        "archive_bytes": archive.stat().st_size,
-        "archive_sha256": sha256_file(archive),
+        "archive_bytes": pinned.size,
+        "archive_sha256": pinned.sha,
         "native_exe": str(exe),
         "native_selection": asdict(selection),
         "native_selected_build": selection.selected_build,
         "native_selection_reason": selection.reason,
         "native_cpu_avx2_supported": selection.cpu_avx2_supported,
         "native_version": version,
-        "safe_verify_ok": result.returncode == 0,
+        "safe_verify_ok": pinned.verified,
         "schema": manifest.get("schema"),
         "index_mode": manifest.get("index_mode", "legacy-full"),
         "project_semantic_hash": manifest.get("project_semantic_hash"),
@@ -3057,6 +2941,7 @@ def native_archive_status(project: Path, native_exe: str | None = None, memory_z
     }
 
 
+@generations.consistent
 def native_archive_search(project: Path, query: str, limit: int = 10, native_exe: str | None = None, memory_zone: str = "nearest", memory_zone_path: str | None = None) -> dict[str, Any]:
     zone = resolve_memory_zone(project, memory_zone, memory_zone_path)
     project = Path(zone.active_root)
@@ -3154,6 +3039,7 @@ def _projection_source_evidence(sections: dict[str, list[dict[str, Any]]], event
     return [requested[key] for key in sorted(requested)]
 
 
+@generations.consistent
 def native_archive_current_projection(
     project: Path,
     query: str = "",
@@ -3228,6 +3114,7 @@ def native_archive_current_projection(
     return body
 
 
+@generations.consistent
 def native_archive_context_pack(project: Path, query: str, max_bytes: int = 20000, native_exe: str | None = None, memory_zone: str = "nearest", memory_zone_path: str | None = None) -> dict[str, Any]:
     zone = resolve_memory_zone(project, memory_zone, memory_zone_path)
     project = Path(zone.active_root)
@@ -3366,6 +3253,7 @@ def native_archive_context_pack(project: Path, query: str, max_bytes: int = 2000
     }
 
 
+@generations.consistent
 def native_archive_record_prompt_response(
     project: Path,
     prompt_file: Path,
@@ -3385,18 +3273,19 @@ def native_archive_record_prompt_response(
     exe = locate_native_ithz(native_exe)
     if not project_archive_path(project).exists():
         build_native_archive(project, str(exe))
-    prompt_text = sanitize_text(prompt_file.read_text(encoding="utf-8", errors="replace"))
-    response_text = sanitize_text(response_file.read_text(encoding="utf-8", errors="replace"))
+    prompt_text = prompt_file.read_text(encoding="utf-8")
+    response_text = response_file.read_text(encoding="utf-8")
     task = sanitize_text(task)
     prompt_redaction = redact_text(prompt_text)
     response_redaction = redact_text(response_text)
     local_only = mode == "full-local-only"
     if local_only and (prompt_redaction["redacted"] or response_redaction["redacted"]):
         raise ValueError("local_only_prompt_memory_secret_like_content_blocked")
-    archive_sha256_before = sha256_file(project_archive_path(project))
+    archive_sha256_before = generations.view(project_archive_path(project), exe).sha
+    prompt_log_bytes = b""
     try:
         prompt_log_bytes = extract_archive_file_bytes(project, PROMPT_LOG_PATH, str(exe))
-        rows = [sanitize_json_value(json.loads(line)) for line in prompt_log_bytes.decode("utf-8-sig").splitlines() if line.strip()]
+        rows = history.rows(prompt_log_bytes)
     except RuntimeError as exc:
         if "path not found" not in str(exc):
             raise
@@ -3440,7 +3329,9 @@ def native_archive_record_prompt_response(
     manifest.setdefault("memory_layers", {})["review"] = "review/"
     manifest["archive_semantic_hash"] = stable_json_hash({"previous": manifest.get("archive_semantic_hash"), "prompt_rows": rows, "memory_synthesis_hash": synthesis["memory_synthesis_hash"]})
     layer_updates["manifest.json"] = dump_pretty(manifest).encode("utf-8")
-    layer_updates[PROMPT_LOG_PATH] = _jsonl_bytes(rows)
+    _check_history(project, str(exe), events, manifest)
+    layer_updates.pop(EVENT_LOG_PATH)
+    layer_updates[PROMPT_LOG_PATH] = history.append_bytes(prompt_log_bytes, _jsonl_bytes([record]))
     batch_update = update_archive_files_bytes(
         project,
         layer_updates,
@@ -3448,7 +3339,8 @@ def native_archive_record_prompt_response(
         "safe",
         archive_sha256_before,
     )
-    archive = native_archive_status(project, str(exe))
+    archive = {"archive_sha256": batch_update["archive_sha256_after"], "archive_bytes": batch_update["archive_bytes"],
+               "safe_verify_ok": True, "active_memory_zone": zone.active_memory_zone, "prompt_record_count": len(rows)}
     return {"record": record, "archive": archive, "updates": [batch_update], "update_mode": "native_memory_update_files_batch", "active_memory_zone": zone.active_memory_zone}
 
 

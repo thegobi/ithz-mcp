@@ -6,6 +6,7 @@ from typing import Any
 
 from .canonical_json import sanitize_json_value, sanitize_text
 from .hashing import stable_json_hash
+from .generations import consistent
 from .native_archive_store import (
     BLOCKED_CLAIM_LOG_PATH,
     CLAIM_LOG_PATH,
@@ -13,50 +14,26 @@ from .native_archive_store import (
     REPLICATION_PACK_LOG_PATH,
     REVIEWER_NOTE_LOG_PATH,
     archive_append_event,
-    build_native_archive,
-    extract_archive_file_bytes,
     project_archive_path,
 )
 from .safety import redaction_block_reason
 
 
 def _load_jsonl(project: Path, inner_path: str, native_exe: str | None = None) -> list[dict[str, Any]]:
-    try:
-        data = extract_archive_file_bytes(project, inner_path, native_exe)
-    except (FileNotFoundError, RuntimeError):
+    from .native_archive_store import _load_archive_jsonl_optional
+    if not project_archive_path(project).exists():
         return []
-    rows = []
-    for line in data.decode("utf-8", errors="replace").splitlines():
-        if not line.strip():
-            continue
-        try:
-            import json
-
-            item = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(item, dict):
-            rows.append(item)
-    return rows
+    return _load_archive_jsonl_optional(project, inner_path, native_exe)
 
 
 def _load_json(project: Path, inner_path: str, native_exe: str | None = None) -> dict[str, Any]:
-    try:
-        data = extract_archive_file_bytes(project, inner_path, native_exe)
-    except (FileNotFoundError, RuntimeError):
-        return {}
-    try:
-        import json
-
-        loaded = json.loads(data.decode("utf-8", errors="replace"))
-    except json.JSONDecodeError:
-        return {}
-    return loaded if isinstance(loaded, dict) else {}
-
-
-def _ensure_archive(project: Path, native_exe: str | None = None) -> None:
+    from .native_archive_store import _load_archive_json_optional
     if not project_archive_path(project).exists():
-        build_native_archive(project, native_exe)
+        return {}
+    doc = _load_archive_json_optional(project, inner_path, {}, native_exe)
+    if not isinstance(doc, dict):
+        raise ValueError("invalid ledger")
+    return doc
 
 
 def _clean_list(values: list[str] | None) -> list[str]:
@@ -93,7 +70,6 @@ def add_claim(
     memory_zone_path: str | None = None,
     include_git: bool = False,
 ) -> dict[str, Any]:
-    _ensure_archive(project, native_exe)
     clean_text = _require_safe_text(text)
     clean_scope = sanitize_text(scope or "project")
     clean_status = sanitize_text(status or "allowed_scoped")
@@ -134,7 +110,6 @@ def block_claim(
     memory_zone_path: str | None = None,
     include_git: bool = False,
 ) -> dict[str, Any]:
-    _ensure_archive(project, native_exe)
     clean_text = _require_safe_text(text)
     clean_reason = _require_safe_text(reason, "reason")
     clean_claim_id = sanitize_text(claim_id or _slug(clean_text, "blocked"))
@@ -177,7 +152,6 @@ def create_replication_pack_record(
     memory_zone_path: str | None = None,
     include_git: bool = False,
 ) -> dict[str, Any]:
-    _ensure_archive(project, native_exe)
     clean_pack_id = _require_safe_text(pack_id, "pack_id")
     clean_manifest = sanitize_text(manifest_path or "")
     if clean_manifest and redaction_block_reason(clean_manifest):
@@ -212,7 +186,6 @@ def add_reviewer_note(
     memory_zone_path: str | None = None,
     include_git: bool = False,
 ) -> dict[str, Any]:
-    _ensure_archive(project, native_exe)
     clean_text = _require_safe_text(text)
     clean_target = _require_safe_text(target, "target")
     clean_note_id = sanitize_text(note_id or _slug(f"{clean_target} {clean_text}", "reviewer"))
@@ -227,16 +200,19 @@ def add_reviewer_note(
     return {"added": True, "note_id": clean_note_id, "record": metadata, "append": event}
 
 
+@consistent
 def list_allowed_claims(project: Path, native_exe: str | None = None) -> dict[str, Any]:
     rows = _load_jsonl(project, CLAIM_LOG_PATH, native_exe)
     return {"schema": "ithz_mcp_allowed_claims_v1", "claim_count": len(rows), "rows": rows}
 
 
+@consistent
 def list_blocked_claims(project: Path, native_exe: str | None = None) -> dict[str, Any]:
     rows = _load_jsonl(project, BLOCKED_CLAIM_LOG_PATH, native_exe)
     return {"schema": "ithz_mcp_blocked_claims_v1", "blocked_claim_count": len(rows), "rows": rows}
 
 
+@consistent
 def project_ledger_summary(project: Path, native_exe: str | None = None) -> dict[str, Any]:
     summary = _load_json(project, PROJECT_LEDGER_SUMMARY_PATH, native_exe)
     if not summary:
@@ -275,6 +251,7 @@ def _best_match(query: str, rows: list[dict[str, Any]]) -> tuple[dict[str, Any] 
     return best, best_score
 
 
+@consistent
 def get_claim_evidence(project: Path, query: str, native_exe: str | None = None) -> dict[str, Any]:
     clean_query = _require_safe_text(query, "query")
     claims = _load_jsonl(project, CLAIM_LOG_PATH, native_exe)
@@ -294,6 +271,7 @@ def get_claim_evidence(project: Path, query: str, native_exe: str | None = None)
     )
 
 
+@consistent
 def can_i_claim(project: Path, query: str, native_exe: str | None = None) -> dict[str, Any]:
     evidence = get_claim_evidence(project, query, native_exe)
     blocked = evidence.get("blocked_match")

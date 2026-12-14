@@ -5,6 +5,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from . import generations
+from .hashing import sha256_file
 from .canonical_json import dump_pretty
 from .hashing import stable_json_hash
 from .native_archive_store import archive_append_events, build_native_archive, extract_archive_file_bytes, project_archive_path, resolve_memory_zone
@@ -137,6 +139,7 @@ def record_durable_instruction(
     )
 
 
+@generations.consistent
 def record_durable_instructions(
     project: Path,
     instructions: list[dict[str, Any]],
@@ -151,6 +154,7 @@ def record_durable_instructions(
     active_root = Path(active_zone.active_root)
     if not project_archive_path(active_root).exists():
         build_native_archive(active_root, native_exe)
+    expected = sha256_file(project_archive_path(active_root))
     all_rows = {
         instruction_type: _load_jsonl(active_root, path, native_exe)
         for instruction_type, path in INSTRUCTION_LOG_PATHS.items()
@@ -231,6 +235,7 @@ def record_durable_instructions(
             native_exe=native_exe,
             memory_zone="current",
             include_git=include_git,
+            expected_archive_sha256=expected,
             extra_updates=extra_updates,
             manifest_extra={
                 "durable_instruction_count": sum(len(rows) for rows in all_rows.values()),
@@ -284,6 +289,7 @@ def ingest_user_instruction(
     )
 
 
+@generations.consistent
 def durable_instruction_status(project: Path, native_exe: str | None = None, memory_zone: str = "nearest", memory_zone_path: str | None = None) -> dict[str, Any]:
     active_zone = resolve_memory_zone(project, memory_zone, memory_zone_path)
     active_root = Path(active_zone.active_root)

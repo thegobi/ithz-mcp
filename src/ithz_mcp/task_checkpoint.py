@@ -12,7 +12,7 @@ from typing import Any
 
 from .canonical_json import dump_pretty, sanitize_json_value, sanitize_text
 from .hashing import stable_json_hash
-from .native_archive_store import archive_append_events, archive_create_snapshot, extract_archive_file_bytes, native_archive_record_prompt_response, project_archive_path, build_native_archive
+from .native_archive_store import archive_append_events, archive_create_snapshot, extract_archive_file_bytes, native_archive_record_prompt_response, project_archive_path
 from .prompt_memory import redact_text
 from .safety import ignore_reason, normalize_rel, redaction_block_reason
 
@@ -135,8 +135,6 @@ def archive_ingest_project_memory(
     include_git: bool = False,
 ) -> dict[str, Any]:
     project = project.resolve()
-    if not project_archive_path(project).exists():
-        build_native_archive(project, native_exe)
     rows: list[dict[str, Any]] = []
     events: list[dict[str, Any]] = []
     for source in sources:
@@ -145,7 +143,7 @@ def archive_ingest_project_memory(
         if not allowed:
             rows.append({"source": str(source), "indexed": False, "reason": reason, "event_count": 0})
             continue
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = path.read_text(encoding="utf-8")
         rel = normalize_rel(path.relative_to(project)) if path.resolve().is_relative_to(project) else path.name
         extracted = extract_workflow_events_from_text(rel, text)
         rows.append(
@@ -353,15 +351,13 @@ def archive_finalize_task(
     task = sanitize_text(task)
     docs_impact = sanitize_text(docs_impact)
     memory_impact = sanitize_text(memory_impact)
-    if not project_archive_path(project).exists():
-        build_native_archive(project, native_exe)
     summary_text = summary
     if summary_file:
         path = summary_file if summary_file.is_absolute() else project / summary_file
         allowed, reason = _source_allowed(path)
         if not allowed:
             raise ValueError(f"summary_file_not_allowed:{reason}")
-        summary_text = path.read_text(encoding="utf-8", errors="replace")
+        summary_text = path.read_text(encoding="utf-8")
     safe_summary = _safe_text(summary_text or task)
     if safe_summary["blocked_after_redaction"]:
         raise ValueError("summary_contains_unredactable_secret_like_content")
