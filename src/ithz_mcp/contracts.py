@@ -303,10 +303,27 @@ def tool_result(req_id, method, args, value, info, budget):
             return render(offset + best["structuredContent"]["_ithz"]["count"])[0]
     observability.sources(())
     summary = keep_receipts(data)
+    if n and offset < n:
+        row = rows[offset]
+        key = (row.get("evidence_id") or row.get("event_id")) if isinstance(row, dict) else None
+        summary[field] = []
+        summary.update(row_count=0, skipped_offset=offset, skipped_reason="row_exceeds_transport")
+        if data.get("requested_ids"):
+            from . import evidence
+            summary.update(evidence.delivery(data["requested_ids"], [], data.get("evidence_gaps", []), "byte_budget"))
+        if key and info.get("generation_after"):
+            summary["undelivered_row"] = {"id": key, "reason": "row_exceeds_transport",
+                "tool": "ithz_archive_get_evidence", "arguments": {
+                    "identifier": key, "expected_archive_sha256": info["generation_after"],
+                    **{k: args[k] for k in ("project", "memory_zone", "memory_zone_path", "as_of_event", "as_of_utc") if k in args}}}
+    elif data.get("requested_ids"):
+        from . import evidence
+        summary.update(evidence.delivery(data["requested_ids"], [], data.get("evidence_gaps", []), "byte_budget"))
     summary.update(truncated=True, fallback_required=True, complete=False, original_response_bytes=size,
                    truncation_reason="max_response_bytes", max_response_bytes=budget,
                    original_sha256=hashlib.sha256(encoded(data)).hexdigest())
-    meta = describe_delivery(summary, method, info, args, offset, False, 0, None)
+    following = f"{identity}:{offset+1}" if n and offset + 1 < n else None
+    meta = describe_delivery(summary, method, info, args, offset, bool(following), 0, following)
     meta.update(total=data.get("total_matches", n), source_status=result["structuredContent"]["_ithz"]["status"])
     packed = _output({**summary, "_ithz": meta})
     if len(encoded(packed)) + len(encoded(req_id)) + 48 > budget:
@@ -315,6 +332,12 @@ def tool_result(req_id, method, args, value, info, budget):
         essential = {k: v for k, v in keep_receipts(desc).items() if k in
                      {"case_id", "final_verdict", "valid", "commit_id", "appended", "operation_id",
                       "memory_synthesis_valid", "project_ledger_valid", "append_only_valid"}}
+        if "undelivered_row" in summary:
+            essential[field] = []
+            key = summary["undelivered_row"]["id"]
+            essential["undelivered_row"] = {"id": key, "tool": "ithz_archive_get_evidence",
+                                           "reason": "row_exceeds_transport"}
+            essential.update(not_delivered=[key], delivered_ids=[], missing_evidence=[key])
         essential.update(truncated=True, fallback_required=True, action_permitted=False,
                          reason="receipt_too_large", complete=False)
         return _output({**essential, "_ithz": meta})

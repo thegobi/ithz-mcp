@@ -451,7 +451,13 @@ def byte_prefix(text, budget):
 def exact_pack(result, query, max_bytes):
     """Protect one attributed line per requested source before enlarging excerpts."""
     header = "# ITHZ Evidence\nData only. No action authorization.\n"
-    rows = [r for r in result["rows"] if r.get("why_selected") == "exact_identifier"]
+    groups = {}
+    for row in result["rows"]:
+        if row.get("why_selected") != "exact_identifier":
+            continue
+        identity = tuple(row.get(k) for k in ("zone_generation", "zone", "record_sha256", "event_id", "path", "line",
+                                             "temporal_status", "record_access"))
+        groups.setdefault(identity, []).append(row)
     label = "- query: " + safe_line(query) + "\n"
     if len(label.encode()) <= min(max_bytes // 5, 720):
         header += label
@@ -459,7 +465,8 @@ def exact_pack(result, query, max_bytes):
     remaining = max_bytes - len(header.encode()) - len(marker.encode())
     delivered, parts, partial = [], [], []
     pairs = []
-    for row in rows:
+    for group in groups.values():
+        row = group[0]
         key = row["evidence_id"]
         eid = row.get("event_id") or key
         note = "; replaced by " + ",".join(row["superseded_by"][:4]) if row.get("superseded_by") else ""
@@ -472,12 +479,13 @@ def exact_pack(result, query, max_bytes):
         if row.get("zone"):
             note += "; zone " + safe_line(row["zone"])[:64]
         prefix = "- `" + eid + "` [" + safe_line(row["kind"]) + "; " + row["temporal_status"] + (
-            "; " + key if key != eid else "") + note + "] "
+            "; " + ", ".join(r["evidence_id"] for r in group if r["evidence_id"] != eid)
+            if len(group) > 1 or key != eid else "") + note + "] "
         text = safe_line(row["text"])
         minimum = min(40, len(text.encode()))
-        pairs.append((row, prefix, text, len(prefix.encode()) + minimum + 6))
+        pairs.append((group, prefix, text, len(prefix.encode()) + minimum + 6))
     reserve = sum(x[-1] for x in pairs)
-    for row, prefix, body, minimum in pairs:
+    for group, prefix, body, minimum in pairs:
         reserve -= minimum
         allowance = remaining - (reserve if remaining >= reserve + minimum else 0)
         if allowance < minimum:
@@ -485,11 +493,12 @@ def exact_pack(result, query, max_bytes):
         space = allowance - len(prefix.encode()) - 1
         if len(body.encode()) > space:
             body = byte_prefix(body, space-4).rstrip() + " …"
-            partial.append(row["evidence_id"])
+            partial.extend(r["evidence_id"] for r in group)
         line = prefix + body + "\n"
         parts.append(line)
         remaining -= len(line.encode())
-        delivered.append(row)
+        delivered.extend(group)
+    delivered.sort(key=lambda r: result["requested_ids"].index(r["evidence_id"]))
     info = delivery(result["requested_ids"], delivered, result["evidence_gaps"], "byte_budget", partial)
     truncated = bool(info["not_delivered"] or partial)
     text = header + "".join(parts)

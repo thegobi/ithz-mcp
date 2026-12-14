@@ -180,6 +180,48 @@ class ExactEvidence(unittest.TestCase):
         self.assertTrue(short["truncated"])
         self.assertFalse(short["rows"])
 
+    def test_over_limit_row_not_delivered_and_next_cursor(self):
+        big = "origin " + "x "*20000 + "not-in-summary"
+        store.archive_append_event(self.project, "note", big)
+        for name, field in (("ithz_archive_search_context", "rows"), ("ithz_search_context", "value")):
+            query = "evt_000008 evt_000003"
+            args = {"query": query}
+            frame = {"jsonrpc": "2.0", "id": 101, "method": "tools/call", "params": {"name": name, "arguments": args}}
+            def call():
+                return mcp_server.handle_request(frame, self.project, "native-archive")["result"]["structuredContent"]
+            one = call()
+            self.assertEqual(one[field], [])
+            self.assertTrue(one["fallback_required"])
+            self.assertFalse(one["_ithz"]["complete"])
+            self.assertIn("evt_000008", one["not_delivered"])
+            how = one["undelivered_row"]
+            self.assertEqual(how["tool"], "ithz_archive_get_evidence")
+            self.assertTrue(evidence.get_evidence(self.project, **how["arguments"])["found"])
+            args["page_cursor"] = one["_ithz"]["next_cursor"]
+            two = call()
+            self.assertEqual(two["delivered_ids"], ["evt_000003"])
+            self.assertEqual(two[field][0]["event_id"], "evt_000003")
+            self.assertIsNone(two["_ithz"]["next_cursor"])
+            self.assertEqual(one["_ithz"]["generation"], two["_ithz"]["generation"])
+        cross = store.archive_cross_zone_context_pack(self.project, "evt_000008", 1000)
+        self.assertTrue(cross["truncated"])
+        self.assertNotIn("not-in-summary", json.dumps(cross))
+        self.assertEqual(cross["rows"][0]["storage"], "reference_only")
+
+    def test_same_observation_with_many_aliases_and_independent_repetitions(self):
+        aliases = "checkpoint_000005 ckpt_000005 STOP-20260304 evt_000005"
+        pack = store.native_archive_context_pack(self.project, aliases)
+        self.assertEqual(pack["delivered_ids"], evidence.requested(aliases))
+        self.assertEqual(len(pack["source_receipts"]), 4)
+        self.assertEqual(pack["text"].count("Task checkpoint:"), 1)
+        self.assertEqual(evidence.cited_events(pack["text"]), ["evt_000005"])
+        store.archive_append_event(self.project, "note", "first independent evidence", source="A")
+        store.archive_append_event(self.project, "note", "first independent evidence", source="B")
+        for query in ("independent evidence", "evt_000008 evt_000009"):
+            answer = store.native_archive_context_pack(self.project, query, 1000)
+            self.assertCountEqual(evidence.cited_events(answer["text"]), ["evt_000008", "evt_000009"])
+            self.assertEqual(answer["text"].count("first independent evidence"), 2)
+
     def test_protocol_search_aliases_and_generation(self):
         for name in ("ithz_search_context", "ithz_archive_search_context", "ithz_archive_get_context_pack",
                      "ithz_get_context_pack", "ithz_focus_context_pack", "ithz_archive_get_evidence"):
