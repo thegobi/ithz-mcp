@@ -48,6 +48,7 @@ LEGACY_TOOLS = {
     "ithz_archive_memory_index_status",
     "ithz_archive_search_context",
     "ithz_archive_get_evidence",
+    "ithz_archive_verify_content",
     "ithz_archive_get_context_pack",
     "ithz_archive_cross_zone_context_pack",
     "ithz_durable_instruction_status",
@@ -74,6 +75,7 @@ ARCHIVE_ONLY_TOOLS = {
     "ithz_archive_memory_index_status",
     "ithz_archive_search_context",
     "ithz_archive_get_evidence",
+    "ithz_archive_verify_content",
     "ithz_archive_get_context_pack",
     "ithz_archive_cross_zone_context_pack",
     "ithz_durable_instruction_status",
@@ -527,6 +529,7 @@ def mcp_tool_schemas(storage_profile: str = "legacy", server_mode: str = "read-o
     sha = {"type": "string", "pattern": "^[a-f0-9]{64}$"}
     event_id = {"type": "string", "pattern": "^evt_[0-9]{6,12}$"}
     schemas.extend([
+        _tool_schema("ithz_archive_verify_content", "Independently verify logical entries. A local check confers no external trust.", {**archive_props}),
         _tool_schema("ithz_archive_get_evidence",
             "Read an original logical record by exact ID. Pin the returned generation when continuing byte pages.",
             {**archive_props, "identifier": {"type": "string", "minLength": 1, "maxLength": 160},
@@ -605,6 +608,9 @@ def _dispatch(method: str, params: dict[str, Any], default_project: Path, storag
     if method in WORKFLOW_READ_TOOLS | WORKFLOW_WRITE_TOOLS:
         return development_workflow.dispatch(method.removeprefix("ithz_workflow_"), project, params)
     history_args = {k: params[k] for k in ("as_of_event", "as_of_utc") if k in params}
+    if method == "ithz_archive_verify_content":
+        from .verification import verify_archive
+        return verify_archive(project)
     if method == "ithz_archive_get_evidence":
         return evidence.get_evidence(project, params["identifier"], memory_zone="current",
                     offset=params.get("offset", 0), expected_archive_sha256=params.get("expected_archive_sha256"),

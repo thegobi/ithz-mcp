@@ -540,6 +540,38 @@ def command_ingest_user_instruction(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_verify_content(args):
+    from . import history, verification, witness
+    project = require_project(args.project)
+    if getattr(args, "proposal", False):
+        emit(witness.request(project, args.project_id, args.sequence, args.previous, args.native_exe))
+        return 0
+    inputs = (args.project_id, args.witness_chain, args.public_key, args.pinned_head)
+    if any(v is not None for v in inputs):
+        if not all(inputs):
+            raise ValueError("all_witness_inputs_required")
+        path = Path(args.witness_chain)
+        if path.stat().st_size > 16 << 20:
+            raise ValueError("witness_file_size_limit")
+        result = witness.verify(project, project_id=args.project_id, public_key_hex=args.public_key,
+                                chain=history.loads(path.read_bytes()), pinned_head=args.pinned_head, native_exe=args.native_exe)
+    else:
+        result = verification.verify_archive(project, args.native_exe, deep=args.deep)
+    emit(result)
+    if args.require_pinned and not result.get("entire_generation_witnessed"):
+        return 2
+    return 0 if result["valid"] else 1
+
+
+def command_evidence(args):
+    from . import evidence
+    result = evidence.get_evidence(require_project(args.project), args.identifier, args.native_exe, "current",
+                      as_of_event=args.as_of_event, as_of_utc=args.as_of_utc, offset=args.offset,
+                      expected_archive_sha256=args.expected_archive_sha256)
+    emit(result)
+    return 0 if result.get("found") else 1
+
+
 def command_archive_memory_index_status(args: argparse.Namespace) -> int:
     emit(archive_memory_index_status(require_project(args.project), args.native_exe, args.memory_zone, args.memory_zone_path))
     return 0
@@ -1590,6 +1622,35 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--memory-zone", choices=["nearest", "current", "parent"], default="nearest")
     p.add_argument("--memory-zone-path", help="Explicit project directory or project.ithz path.")
     p.set_defaults(func=command_ingest_user_instruction)
+
+    p = sub.add_parser("archive-verify-content", allow_abbrev=False)
+    p.add_argument("--project", default=".")
+    p.add_argument("--native-exe")
+    p.add_argument("--deep", action="store_true")
+    p.add_argument("--project-id")
+    p.add_argument("--public-key")
+    p.add_argument("--pinned-head")
+    p.add_argument("--witness-chain")
+    p.add_argument("--require-pinned", action="store_true")
+    p.set_defaults(func=command_verify_content)
+
+    p = sub.add_parser("archive-witness-request", allow_abbrev=False)
+    p.add_argument("--project", default=".")
+    p.add_argument("--native-exe")
+    p.add_argument("--project-id", required=True)
+    p.add_argument("--sequence", type=int, default=1)
+    p.add_argument("--previous", default="0"*64)
+    p.set_defaults(func=command_verify_content, proposal=True)
+
+    p = sub.add_parser("archive-get-evidence", allow_abbrev=False)
+    p.add_argument("--project", default=".")
+    p.add_argument("--native-exe")
+    p.add_argument("--identifier", required=True)
+    p.add_argument("--as-of-event")
+    p.add_argument("--as-of-utc")
+    p.add_argument("--offset", default=0, type=int)
+    p.add_argument("--expected-archive-sha256")
+    p.set_defaults(func=command_evidence)
 
     p = sub.add_parser("archive-memory-index-status")
     p.add_argument("--project", default=".")

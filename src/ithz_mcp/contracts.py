@@ -20,6 +20,7 @@ REQUIRED = {
     "archive_zone_status": "active_memory_zone", "archive_memory_index_status": "event_count",
     "workflow_profile_status": "exists", "durable_instruction_status": "exists",
     "can_i_claim": "can_claim", "rag_status": "index_exists", "memory_integrity_status": "schema",
+    "archive_verify_content": "schema valid errors generation local_commitment external_anchor",
     "archive_get_evidence": "found generation entry_base64 entry_sha256 source",
     "archive_correct_event": "appended operation_id replayed event update",
     "archive_append_event": "appended operation_id replayed event update",
@@ -163,7 +164,7 @@ def view(value):
 
 def describe_delivery(data, method, info, args, offset, more, count, next_cursor):
     invalid = any(data.get(k) is False for k in ("safe_verify_ok", "index_valid", "memory_synthesis_valid",
-                  "append_only_valid", "project_ledger_valid", "valid")) or bool(data.get("archive_error"))
+                  "append_only_valid", "project_ledger_valid", "integrity_valid", "valid")) or bool(data.get("archive_error"))
     absent = any(data.get(k) is False for k in ("exists", "archive_exists"))
     absent |= data.get("index_exists") is False and data.get("storage_profile") != "native-archive"
     shortened = bool(data.get("truncated") or data.get("budget_truncated") or data.get("not_delivered") or more)

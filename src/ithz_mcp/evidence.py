@@ -79,13 +79,13 @@ def checked_sources(doc, manifest):
             raise ValueError("source_index_manifest_mismatch")
 
 
-def instruction_rows(project, exe, manifest, events):
+def instruction_rows(project, exe, manifest, events, *, files=None):
     from . import native_archive_store as store
     from .instruction_memory import (INSTRUCTION_LOG_PATHS, INSTRUCTION_INDEX_PATH, ID_PREFIX_BY_TYPE,
                                      EVENT_KIND_BY_TYPE, _instruction_index)
     by_id, groups = {}, {}
     for kind, path in INSTRUCTION_LOG_PATHS.items():
-        rows = store._load_archive_jsonl_optional(project, path, str(exe))
+        rows = history.rows(files.get(path, b"")) if files is not None else store._load_archive_jsonl_optional(project, path, str(exe))
         groups[kind] = rows
         for line, item in enumerate(rows, 1):
             key = item.get("instruction_id")
@@ -97,7 +97,9 @@ def instruction_rows(project, exe, manifest, events):
             by_id[key] = (item, path, line)
     if by_id or manifest.get("instruction_index_hash"):
         derived = _instruction_index(groups)
-        if (store._load_archive_json(project, INSTRUCTION_INDEX_PATH, str(exe)) != derived or
+        actual = (history.loads(files[INSTRUCTION_INDEX_PATH]) if files is not None else
+                  store._load_archive_json(project, INSTRUCTION_INDEX_PATH, str(exe)))
+        if (actual != derived or
                 derived["instruction_index_hash"] != manifest.get("instruction_index_hash") or
                 manifest.get("durable_instruction_count", len(by_id)) != len(by_id)):
             raise ValueError("instruction_index_mismatch")
@@ -131,6 +133,9 @@ class Catalog:
             self.events = history.rows(raw)
         with observability.phase("verify_history"):
             store._check_history(project, str(exe), self.events, self.manifest, raw)
+            from .verification import SEAL, local_status
+            if SEAL in self.manifest:
+                local_status(view.inventory())
             self.receipts = self.manifest.get(history.CHAIN, [])
             self.generation = view.sha
             self.instructions = instruction_rows(project, exe, self.manifest, self.events)

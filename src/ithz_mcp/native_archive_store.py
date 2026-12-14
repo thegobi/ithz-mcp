@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from .bootstrap_contract import PROJECT_BOOTSTRAP
-from . import generations, history, evidence, observability
+from . import generations, history, evidence, observability, verification
 from .observability import current as current_operation
 from .observability import phase as timed_phase
 from .publication import (ArchiveWriteLockError as ArchiveWriteLockError, GenerationConflict, check_generation,
@@ -1212,8 +1212,22 @@ def _finish_update(archive: Path, candidate: Path, before: str, updates: dict[st
 
 def _update_archive_files_by_repack(
     archive: Path, updates: dict[str, bytes], native_exe: Path, verify: str,
-    archive_sha256_before: str, fallback_reason: str, inventory: dict[str, bytes], expected_data: str,
+    archive_sha256_before: str, fallback_reason: str, inventory: dict[str, bytes] | None = None,
+    expected_data: str | None = None,
 ) -> dict[str, Any]:
+    if inventory is None:
+        # Legacy six-argument entry still verifies the supplied source and
+        # constructs the plan itself before taking the publication path.
+        probe = _run_native_bytes(["--verify", str(archive), "--verify=safe"], native_exe,
+                                  timeout=_native_update_timeout_seconds())
+        if probe.returncode:
+            raise RuntimeError("archive_repack_preflight_failed")
+        if archive.name != ARCHIVE_NAME:
+            raise ValueError("project_archive_required")
+        return update_archive_files_bytes(archive.parent, updates, str(native_exe), verify,
+                                          expected_archive_sha256=archive_sha256_before, _repack=fallback_reason)
+    if expected_data is None:
+        raise ValueError("expected_data_required")
     with stage(archive) as tmp:
         extracted = tmp / "dataset"
         candidate = tmp / ARCHIVE_NAME
@@ -1305,8 +1319,11 @@ def build_native_archive(
             manifest = _prepare_dataset(project, work, include_child_zones, index_mode, include_source_snapshot)
             candidate = staging / ARCHIVE_NAME
             dataset = work / "dataset"
-            expected_data = generations.dataset_hash({file.relative_to(dataset).as_posix(): file.read_bytes()
-                                                       for file in dataset.rglob("*") if file.is_file()})
+            files = {f.relative_to(dataset).as_posix(): f.read_bytes() for f in dataset.rglob("*") if f.is_file()}
+            files["manifest.json"] = verification.stamp(files, None)
+            (dataset / "manifest.json").write_bytes(files["manifest.json"])
+            manifest = history.loads(files["manifest.json"])
+            expected_data = generations.dataset_hash(files)
             result = _run_native_bytes(["--pack-folder", str(work / "dataset"), "--archive", str(candidate), "--verify=safe"],
                                        exe, cwd=staging, timeout=_native_update_timeout_seconds())
             if result.returncode:
@@ -1346,7 +1363,8 @@ def update_archive_file_bytes(project: Path, archive_inner_path: str, data: byte
 
 @generations.consistent
 def update_archive_files_bytes(project: Path, updates: dict[str, bytes], native_exe: str | None = None,
-                               verify: str = "safe", expected_archive_sha256: str | None = None) -> dict[str, Any]:
+                               verify: str = "safe", expected_archive_sha256: str | None = None, *,
+                               _repack: str | None = None) -> dict[str, Any]:
     archive = project_archive_path(project)
     if not updates:
         raise ValueError("archive update is empty")
@@ -1368,11 +1386,11 @@ def update_archive_files_bytes(project: Path, updates: dict[str, bytes], native_
             raise GenerationConflict("archive changed since snapshot")
         with timed_phase("expected_inventory"):
             inventory = pinned.inventory()
-            inventory.update(updates)
+            updates = verification.prepare_update(inventory, updates, before)
             expected_data = generations.dataset_hash(inventory)
         total = sum(len(data) for data in updates.values())
-        if total >= DEFAULT_NATIVE_UPDATE_DIRECT_REPACK_BYTES and not generations.bulk_supported(exe):
-            return _update_archive_files_by_repack(archive, updates, exe, verify, before, "large_update_payload", inventory, expected_data)
+        if _repack or (total >= DEFAULT_NATIVE_UPDATE_DIRECT_REPACK_BYTES and not generations.bulk_supported(exe)):
+            return _update_archive_files_by_repack(archive, updates, exe, verify, before, _repack or "large_update_payload", inventory, expected_data)
         with stage(archive) as tmp:
             with timed_phase("prepare"):
                 candidate = tmp / ARCHIVE_NAME
@@ -2323,8 +2341,11 @@ def archive_append_memory_record(
     if not project_archive_path(active_root).exists():
         build_native_archive(active_root, native_exe)
     exe = locate_native_ithz(native_exe)
-    evidence_archive_hash = generations.view(project_archive_path(active_root), exe).sha
-    events = _memory_events(active_root, str(exe))
+    path = project_archive_path(active_root)
+    evidence_archive_hash = generation(path)
+    events = _memory_events(active_root, str(exe), verified=True)
+    if not evidence_archive_hash or generations.pinned_sha(path) not in (None, evidence_archive_hash):
+        raise GenerationConflict("archive changed before evaluating evidence")
     available_event_ids = {
         str(event.get("event_id")) for event in events if isinstance(event.get("event_id"), str)
     }
@@ -2661,6 +2682,7 @@ def archive_memory_index_status(project: Path, native_exe: str | None = None, me
     snapshots = _snapshot_index(active_root, str(exe)).get("snapshots", [])
     errors = _validate_append_only_events(events)
     manifest = load_archive_manifest(active_root, str(exe))
+    inspection = verification.verify_archive(active_root, str(exe))
     try:
         history.validate_manifest(manifest, events, extract_archive_file_bytes(active_root, EVENT_LOG_PATH, str(exe)))
     except ValueError as exc:
@@ -2706,6 +2728,8 @@ def archive_memory_index_status(project: Path, native_exe: str | None = None, me
         "stale_item_count": len(derived_synthesis["stale_items"]),
         "append_only_valid": not errors,
         "append_only_errors": errors,
+        "integrity_valid": inspection["valid"],
+        "integrity": inspection,
         "snapshot_count": len(snapshots),
         "latest_snapshot": snapshots[-1] if snapshots else None,
     }
@@ -3055,6 +3079,8 @@ def native_archive_status(project: Path, native_exe: str | None = None, memory_z
         "native_cpu_avx2_supported": selection.cpu_avx2_supported,
         "native_version": version,
         "safe_verify_ok": pinned.verified,
+        "verification_scope": "container_only",
+        "content_check": "ithz_archive_verify_content",
         "schema": manifest.get("schema"),
         "index_mode": manifest.get("index_mode", "legacy-full"),
         "project_semantic_hash": manifest.get("project_semantic_hash"),
