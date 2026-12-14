@@ -286,6 +286,8 @@ def publish(target: Path, candidate: Path, expected: str | None, verify) -> dict
         check_generation(target, expected)
         try:
             with phase("replace"):
+                from .memory_trust import recheck
+                recheck()
                 if expected is not None:
                     os.replace(candidate, target)
                 elif os.name == "nt":

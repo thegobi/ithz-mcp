@@ -2351,27 +2351,12 @@ def archive_append_memory_record(
         str(event.get("event_id")) for event in events if isinstance(event.get("event_id"), str)
     }
 
-    def payload_hashes(value: Any, key: str = "") -> set[str]:
-        found: set[str] = set()
-        if isinstance(value, dict):
-            for child_key, child in value.items():
-                found.update(payload_hashes(child, str(child_key)))
-        elif isinstance(value, list):
-            for child in value:
-                found.update(payload_hashes(child, key))
-        elif (
-            isinstance(value, str)
-            and len(value) == 64
-            and all(char in "0123456789abcdef" for char in value)
-            and ("hash" in key.lower() or "sha256" in key.lower())
-        ):
-            found.add(value)
-        return found
-
-    from .memory_trust import load_runtime_trust_policy
-    gate = evaluate_consolidation_candidate(normalized, available_event_ids, payload_hashes(events),
-        source_contents={"event:" + str(event.get("event_id")): event for event in events},
-        trust_policy=load_runtime_trust_policy())
+    from .memory_trust import admission, load_runtime_trust_policy
+    # A digest mentioned by another record does not resolve an artifact.
+    policy = load_runtime_trust_policy(active_root)
+    contents = {"event:" + str(event["event_id"]): event for event in events}
+    gate = evaluate_consolidation_candidate(normalized, available_event_ids, set(),
+        source_contents=contents, trust_policy=policy)
     supersession_receipts: list[dict[str, Any]] = []
     by_id = {str(event.get("event_id")): event for event in events}
     for event in events:
@@ -2421,15 +2406,11 @@ def archive_append_memory_record(
     }
     if accepted and stored_record.get("supersedes"):
         event_spec["supersedes"] = [receipt["target_id"] for receipt in supersession_receipts]
-    result = archive_append_events(
-        active_root,
-        [event_spec],
-        str(exe),
-        "current",
-        None,
-        include_git,
-        expected_archive_sha256=evidence_archive_hash,
-    )
+    with admission(normalized, {**gate, "accepted": accepted}, policy, contents, active_root):
+        result = archive_append_events(
+            active_root, [event_spec], str(exe), "current", None, include_git,
+            expected_archive_sha256=evidence_archive_hash,
+        )
     return {
         "schema": "ithz_append_memory_record_receipt_v1",
         "appended": True,
@@ -2488,6 +2469,11 @@ def _prepare_appends(event_specs, events, git):
         if git is not None:
             event["git"] = git
         _validate_new_event_payload(event, events)
+        if (event.get("metadata") or {}).get("active_abstraction") is True:
+            from .memory_trust import recheck
+            if not isinstance(event["metadata"].get("memory_record"), dict):
+                raise ValueError("active_abstraction_requires_typed_record")
+            recheck(event["metadata"]["memory_record"])
         details = event.get("metadata") or {}
         if "correction_of" in details:
             ref = details["correction_of"]

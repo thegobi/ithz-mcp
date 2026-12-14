@@ -119,7 +119,7 @@ def validate_memory_record(record: dict[str, Any]) -> dict[str, Any]:
     )
 
     confidence = normalized.get("confidence")
-    if not isinstance(confidence, (int, float)) or isinstance(confidence, bool) or not 0 <= float(confidence) <= 1:
+    if type(confidence) not in (int, float) or not 0 <= confidence <= 1:
         raise ValueError("memory_record_confidence_invalid")
     normalized["confidence"] = float(confidence)
 
@@ -202,6 +202,9 @@ def evaluate_consolidation_candidate(
             "schema": "ithz_consolidation_gate_receipt_v1",
             "accepted": False,
             "next_state": "quarantined",
+            "source_present": False, "source_binding_valid": False, "support_verdict": "insufficient",
+            "activation_authorized": False, "action_authorized": False,
+            "scientific_acceptance": "not_established", "technical_acceptance": "not_established",
             "reasons": [str(exc)],
             "receipt_hash": stable_json_hash({"error": str(exc)}),
         }
@@ -213,7 +216,7 @@ def evaluate_consolidation_candidate(
         reasons.append("source_artifacts_missing:" + ",".join(missing_artifacts))
     if not (normalized["source_event_ids"] or normalized["source_artifact_hashes"]):
         reasons.append("candidate_sources_required")
-    source_binding_valid = not reasons
+    source_present = not reasons
     if normalized["verification_state"] not in {"candidate", "quarantined", "verified", "active"}:
         reasons.append("candidate_state_not_promotable")
     if normalized["policy_class"] == "hard" and not normalized["human_approval_ids"]:
@@ -239,7 +242,13 @@ def evaluate_consolidation_candidate(
         "source_event_count": len(normalized["source_event_ids"]),
         "source_artifact_count": len(normalized["source_artifact_hashes"]),
         "raw_sources_preserved": True,
-        "source_binding_valid": source_binding_valid,
+        "source_present": source_present,
+        "source_binding_valid": source_present and bool(support.get("source_content_bound")),
+        "scientific_acceptance": "not_established",
+        "technical_acceptance": "not_established",
+        "action_authorized": False,
+        "key_custody": "outside_verification_scope",
+        "distinct_signers_verified": support["independence_verified"],
         "support_verdict": support["support_verdict"],
         "activation_authorized": support["activation_authorized"],
         "support_receipt_hash": support.get("support_receipt_hash"),

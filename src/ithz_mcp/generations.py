@@ -300,6 +300,10 @@ def view(path: Path, exe: Path) -> View:
     return pool[path]
 
 
+def scoped_roots():
+    return {path.parent for path in (_views.get() or {})}
+
+
 def pinned_sha(path: Path):
     pinned = (_views.get() or {}).get(path)
     return pinned.sha if pinned is not None else None
