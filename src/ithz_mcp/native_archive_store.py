@@ -2484,6 +2484,7 @@ def archive_append_events(
                 raise ValueError("prompt_log_prefix_mismatch")
             extra_updates = dict(extra_updates)
             extra_updates[PROMPT_LOG_PATH] = history.append_bytes(pinned.read(PROMPT_LOG_PATH), _jsonl_bytes(proposed[len(prompt_rows):]))
+            manifest["prompt_id_high_water"] = history.prompt_high_water(proposed, manifest.get("prompt_id_high_water", 0))
             prompt_rows = proposed
             extra_updates.pop(PROMPT_SUMMARY_INDEX_PATH, None)
         with timed_phase("derive_indexes"):
@@ -3310,7 +3311,9 @@ def native_archive_record_prompt_response(
         if "path not found" not in str(exc):
             raise
         rows = []
-    record_id = f"pr_{len(rows) + 1:06d}"
+    manifest = _load_archive_json(project, "manifest.json", str(exe))
+    next_id = history.prompt_high_water(rows, manifest.get("prompt_id_high_water", 0)) + 1
+    record_id = f"pr_{next_id:06d}"
     prompt_id = f"prompt_{record_id[3:]}"
     response_id = f"response_{record_id[3:]}"
     prompt_summary = _summarize_text(prompt_redaction["text"], "prompt")
@@ -3336,7 +3339,7 @@ def native_archive_record_prompt_response(
     events = _memory_events(project, str(exe))
     layer_updates = _layer_update_bytes(events, rows)
     synthesis = _derive_memory_synthesis(events, rows)
-    manifest = _load_archive_json(project, "manifest.json", str(exe))
+    manifest["prompt_id_high_water"] = next_id
     manifest["prompt_record_count"] = len(rows)
     manifest["prompt_summary_index_hash"] = _derive_prompt_summary_index(rows)["prompt_summary_index_hash"]
     manifest["memory_synthesis_hash"] = synthesis["memory_synthesis_hash"]

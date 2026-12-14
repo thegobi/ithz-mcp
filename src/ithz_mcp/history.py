@@ -163,3 +163,21 @@ def record(manifest, oid, request_hash, source, events, raw, additions, *, impor
     chain.append(item)
     manifest["history_sha256"] = hashlib.sha256(raw).hexdigest()
     return item
+
+
+def prompt_high_water(rows, floor=0):
+    """IDs can have holes when a local-only row was excluded from team history."""
+    if type(floor) is not int or floor < 0:
+        raise ValueError("invalid_prompt_high_water")
+    seen = set()
+    for row in rows:
+        key = row.get("record_id")
+        if not isinstance(key, str) or not re.fullmatch(r"pr_\d{6,12}", key, re.ASCII) or key in seen:
+            raise ValueError("invalid_or_duplicate_prompt_id")
+        suffix = key[3:]
+        if (not int(suffix) or f"{int(suffix):06d}" != suffix or
+                row.get("prompt_id") != "prompt_" + suffix or row.get("response_id") != "response_" + suffix):
+            raise ValueError("prompt_identity_mismatch")
+        seen.add(key)
+        floor = max(floor, int(suffix))
+    return floor

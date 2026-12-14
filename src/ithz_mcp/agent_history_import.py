@@ -413,12 +413,16 @@ def archive_import_agent_history(
     expected = sha256_file(project_archive_path(project))
     existing = _load_archive_jsonl_optional(project, PROMPT_LOG_PATH, exe)
     seen = {str(row.get("semantic_prompt_hash")) for row in existing}
+    from . import history
+    from .native_archive_store import load_archive_manifest
+    high = history.prompt_high_water(existing, load_archive_manifest(project, exe).get("prompt_id_high_water", 0))
     rows = list(existing)
     imported: list[dict[str, Any]] = []
     for record in discovery["records"]:
         if record["semantic_prompt_hash"] in seen:
             continue
-        record_id = f"pr_{len(rows) + 1:06d}"
+        high += 1
+        record_id = f"pr_{high:06d}"
         prompt_id = f"prompt_{record_id[3:]}"
         response_id = f"response_{record_id[3:]}"
         row = {

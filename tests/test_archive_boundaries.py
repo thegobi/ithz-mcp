@@ -151,3 +151,28 @@ store.archive_append_event(Path(sys.argv[1]),'note','resume',operation_id='resum
                 with self.assertRaises(publication.ArchiveWriteLockError):
                     publication.publish(self.f, candidate, self.initial, lambda _: None)
         self.assertEqual(sha256_file(self.f), self.initial)
+
+    def test_merge_prompt_occurrences_holes_and_ambiguous_references(self):
+        def row(n, text, private=False):
+            return dict(record_id=f"pr_{n:06d}", prompt_id=f"prompt_{n:06d}", response_id=f"response_{n:06d}",
+                        local_only=private, task=text)
+        pair = [row(1, "same"), row(2, "same")]
+        self.assertEqual(git_merge_driver._merge_prompts([], pair, [])[0], pair)
+        base = [row(1, "local", True), row(2, "two")]
+        merged, conflicts, skipped = git_merge_driver._merge_prompts(base, base, [*base, row(3, "three")])
+        self.assertEqual(([r["record_id"] for r in merged], conflicts, skipped), (["pr_000002", "pr_000003"], [], 1))
+        self.assertEqual(history.prompt_high_water(merged), 3)
+        self.assertTrue(git_merge_driver._merge_prompts([], [row(1, "first")], [row(1, "second")],
+                                                         references=[{"link": "prompt_000001"}])[1])
+        self.assertTrue(git_merge_driver._merge_prompts(base, base, base, references=["response_000001"])[1])
+
+    def test_merge_candidate_swapped_before_publication(self):
+        old = git_merge_driver.shutil.copyfile
+        def inject(source, destination, *args, **kwargs):
+            if Path(destination).name == "new.ithz":
+                return old(self.f, destination)
+            return old(source, destination, *args, **kwargs)
+        with patch.object(git_merge_driver.shutil, "copyfile", side_effect=inject):
+            with self.assertRaises(publication.GenerationConflict):
+                self.branches(("one", "two"), ("first", "second"))
+        self.assertEqual(len(store._memory_events(self.root / "0")), 1)

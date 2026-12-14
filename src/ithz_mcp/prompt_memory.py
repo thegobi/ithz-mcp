@@ -38,7 +38,9 @@ def prompt_memory_status(project: Path) -> dict[str, Any]:
 
 
 def _next_record_id(store: Path) -> str:
-    return f"pr_{len(list((store / 'conversations').glob('pr_*.json'))) + 1:06d}"
+    last = max((int(file.stem[3:]) for file in (store / "conversations").glob("pr_*.json")
+                if re.fullmatch(r"pr_[0-9]{6,12}", file.stem)), default=0)
+    return f"pr_{last + 1:06d}"
 
 
 def _summarize_text(text: str, label: str) -> str:
@@ -79,16 +81,21 @@ def _write_text(path: Path, text: str) -> None:
 
 
 def record_prompt_response(project: Path, prompt_file: Path, response_file: Path, task: str, mode: str = DEFAULT_PROMPT_MEMORY_MODE) -> dict[str, Any]:
+    from .publication import writer
+    task.encode("utf-8", "strict")
     if mode not in PROMPT_MEMORY_MODES:
         raise ValueError("unsupported_prompt_memory_mode")
     if mode == "off":
         return {"recorded": False, "mode": mode, "reason": "prompt_memory_off"}
     prompt_text = prompt_file.read_text(encoding="utf-8")
     response_text = response_file.read_text(encoding="utf-8")
-    prompt_text = sanitize_text(prompt_text)
-    response_text = sanitize_text(response_text)
-    task = sanitize_text(task)
     store = prompt_store(project)
+    with writer(store / "conversations", timeout=30):
+        return _record_locked(store, prompt_text, response_text, task, mode)
+
+
+def _record_locked(store: Path, prompt_text: str, response_text: str, task: str, mode: str):
+
     record_id = _next_record_id(store)
     prompt_id = f"prompt_{record_id[3:]}"
     response_id = f"response_{record_id[3:]}"

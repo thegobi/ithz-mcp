@@ -86,6 +86,7 @@ def _archive_layers(archive: Path) -> dict[str, Any]:
                not k.startswith(("context-commits/", "workflows/profiles/"))}
         return {
             "raw": files[EVENT_LOG_PATH],
+            "prompt_raw": files.get(PROMPT_LOG_PATH, b""),
             "aux": aux,
             "archive": str(archive),
             "status": status,
@@ -218,45 +219,40 @@ def _extend_receipts(manifest, other, merged, start, raw):
                        other["archive_sha256"], merged, raw, merged[cursor:])
 
 
-def _merge_prompts(base: list[dict[str, Any]], ours: list[dict[str, Any]], theirs: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str], int]:
-    conflicts: list[str] = []
-    skipped_private = 0
-    base_by_id = {str(p.get("record_id")): _prompt_semantic_key(p) for p in base if p.get("record_id")}
-    merged: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for prompt in base:
-        if prompt.get("local_only"):
-            skipped_private += 1
+def _merge_prompts(base, ours, theirs, references=(), floor=0):
+    """Never collapse repetitions or retarget references by semantic similarity."""
+    try:
+        for side in (base, ours, theirs):
+            floor = history.prompt_high_water(side, floor)
+    except ValueError:
+        return [], ["invalid_prompt_identity"], 0
+    if ours[:len(base)] != base or theirs[:len(base)] != base:
+        return [], ["historical_prompt_modified"], 0
+    refs = {hit for content in references for hit in re.findall(
+        r"(?i)(?:pr|prompt|response)_\d{6,}", dumps(content).lower())}
+
+    def linked(row):
+        return any(row[k] in refs for k in ("record_id", "prompt_id", "response_id"))
+
+    combined = [*ours, *theirs[len(base):]]
+    private = [row for row in combined if row.get("local_only") or row.get("team_sync_allowed") is False]
+    if any(linked(p) for p in private):
+        return [], ["private_prompt_reference"], len(private)
+    merged, occupied = [], set()
+    for row in combined:
+        if row.get("local_only") or row.get("team_sync_allowed") is False:
             continue
-        key = _prompt_semantic_key(prompt)
-        merged.append(dict(prompt))
-        seen.add(key)
-    new_prompts = []
-    for side_name, side in (("ours", ours), ("theirs", theirs)):
-        for prompt in side:
-            if prompt.get("local_only"):
-                skipped_private += 1
-                continue
-            rid = str(prompt.get("record_id", ""))
-            key = _prompt_semantic_key(prompt)
-            if rid in base_by_id and base_by_id[rid] != key:
-                conflicts.append(f"{side_name}:historical_prompt_modified:{rid}")
-            elif key not in seen:
-                new_prompts.append(dict(prompt))
-                seen.add(key)
-    if conflicts:
-        return [], conflicts, skipped_private
-    new_prompts.sort(key=lambda p: (_prompt_semantic_key(p), str(p.get("task", ""))))
-    next_id = len(merged) + 1
-    for prompt in new_prompts:
-        original = prompt.get("record_id")
-        prompt["merged_from_record_id"] = original
-        prompt["record_id"] = f"pr_{next_id:06d}"
-        prompt["prompt_id"] = f"prompt_{next_id:06d}"
-        prompt["response_id"] = f"response_{next_id:06d}"
-        next_id += 1
-        merged.append(prompt)
-    return merged, [], skipped_private
+        item = dict(row)
+        if item["record_id"] in occupied:
+            if linked(item):
+                return [], ["ambiguous_prompt_reference"], len(private)
+            floor += 1
+            item.update(merged_from_record_id=item["record_id"], record_id=f"pr_{floor:06d}",
+                        prompt_id=f"prompt_{floor:06d}", response_id=f"response_{floor:06d}")
+        occupied.add(item["record_id"])
+        merged.append(item)
+    history.prompt_high_water(merged, floor)
+    return merged, [], len(private)
 
 
 def _workflow_hash(profile: dict[str, Any]) -> str:
@@ -381,7 +377,20 @@ def git_merge_ithz(base: Path, ours: Path, theirs: Path, out: Path, report: Path
                 conflicts.append("invalid_merged_graph")
         except ValueError:
             conflicts.append("conflicting_operation_history")
-    merged_prompts, prompt_conflicts, skipped_private = _merge_prompts(base_layers["prompts"], ours_layers["prompts"], theirs_layers["prompts"])
+    sides = (base_layers, ours_layers, theirs_layers)
+    high = max((side["manifest"].get("prompt_id_high_water", 0) for side in sides), default=0)
+    related = [side[key] for side in sides[1:] for key in ("events", "workflow_profiles", "workflow_prompts")]
+    merged_prompts, prompt_conflicts, skipped_private = _merge_prompts(
+        base_layers["prompts"], ours_layers["prompts"],
+        base_layers["prompts"] if ours_layers["archive_sha256"] == theirs_layers["archive_sha256"]
+        else theirs_layers["prompts"], references=related, floor=high)
+    if not prompt_conflicts:
+        for side in sides:
+            high = history.prompt_high_water(side["prompts"], high)
+        manifest["prompt_id_high_water"] = history.prompt_high_water(merged_prompts, high)
+    if out.resolve() == ours.resolve() and any(
+            row.get("local_only") or row.get("team_sync_allowed") is False for row in ours_layers["prompts"]):
+        conflicts.append("private_prompts_require_separate_export")
     conflicts.extend(prompt_conflicts)
     merged_workflows, workflow_index, workflow_prompts, workflow_conflicts = _merge_workflows(base_layers, ours_layers, theirs_layers)
     conflicts.extend(workflow_conflicts)
@@ -448,20 +457,29 @@ def git_merge_ithz(base: Path, ours: Path, theirs: Path, out: Path, report: Path
                                                             "events": sha256_bytes(events_raw), "prompts": merged_prompts})
         layer_updates = _layer_update_bytes(merged_events, merged_prompts, layers=layers)
         layer_updates[EVENT_LOG_PATH] = events_raw
-        layer_updates[PROMPT_LOG_PATH] = _jsonl_bytes(merged_prompts)
+        prior = ours_layers["prompts"]
+        if merged_prompts[:len(prior)] == prior:
+            layer_updates[PROMPT_LOG_PATH] = history.append_bytes(
+                ours_layers["prompt_raw"], _jsonl_bytes(merged_prompts[len(prior):]))
+        else:
+            layer_updates[PROMPT_LOG_PATH] = _jsonl_bytes(merged_prompts)
         layer_updates[WORKFLOW_INDEX_PATH] = dump_pretty(workflow_index).encode("utf-8")
         layer_updates[WORKFLOW_PROMPT_LOG_PATH] = _jsonl_bytes(workflow_prompts)
         for pid, profile in merged_workflows.items():
             layer_updates[workflow_profile_path(pid)] = dump_pretty(profile).encode("utf-8")
         layer_updates["manifest.json"] = dump_pretty(manifest).encode("utf-8")
-        update_archive_files_bytes(project, layer_updates, expected_archive_sha256=sha256_file(project_archive_path(project)))
+        update = update_archive_files_bytes(project, layer_updates, expected_archive_sha256=ours_layers["archive_sha256"])
         out.parent.mkdir(parents=True, exist_ok=True)
         with _archive_write_lock(out, "git_merge"), publication.stage(out) as folder:
             candidate = folder / "new.ithz"
             shutil.copyfile(project_archive_path(project), candidate)
             for original, layers in ((base, base_layers), (ours, ours_layers), (theirs, theirs_layers)):
                 publication.check_generation(original, layers["archive_sha256"])
-            receipt = publication.publish(out, candidate, expected, lambda path: _verify_candidate(path, locate_native_ithz()))
+            def verify_merge(path):
+                publication.check_generation(path, update["archive_sha256_after"])
+                if _verify_candidate(path, locate_native_ithz()) != update["decoded_sha256"]:
+                    raise ValueError("merge_output_inventory_mismatch")
+            receipt = publication.publish(out, candidate, expected, verify_merge)
             result["archive_sha256"] = receipt["archive_sha256_after"]
     return result
 
