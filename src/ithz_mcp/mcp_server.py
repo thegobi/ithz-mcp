@@ -120,6 +120,11 @@ WORKFLOW_WRITE_TOOLS = {"ithz_workflow_prepare", "ithz_workflow_begin_step", "it
 LEGACY_TOOLS |= WORKFLOW_READ_TOOLS
 ARCHIVE_ONLY_TOOLS |= WORKFLOW_READ_TOOLS
 WRITE_TOOLS |= WORKFLOW_WRITE_TOOLS
+CONTROL_READ = {"ithz_authority_status", "ithz_task_status"}
+CONTROL_WRITE = {"ithz_task_transition"}
+ARCHIVE_ONLY_TOOLS |= CONTROL_READ
+LEGACY_TOOLS |= CONTROL_READ
+WRITE_TOOLS |= CONTROL_WRITE
 
 
 def active_tools(storage_profile: str = "legacy", server_mode: str = "read-only") -> set[str]:
@@ -539,6 +544,22 @@ def mcp_tool_schemas(storage_profile: str = "legacy", server_mode: str = "read-o
             {**archive_props, "event_id": event_id, "text": {"type": "string", "minLength": 1},
              "expected_archive_sha256": sha, "operation_id": {"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"}},
             ["event_id", "text", "expected_archive_sha256", "operation_id"])])
+    from . import task_lifecycle as tasks
+    identity = {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_@.:+/-]{0,159}$"}
+    schemas.extend([
+        _tool_schema("ithz_authority_status", "Host admission status. Status and memory never grant permission.",
+                     {"project": project_prop}),
+        _tool_schema("ithz_task_status", "Read an admitted task revision. No dispatch or restart.",
+                     {"project": project_prop, "scope": identity, "task_id": identity,
+                      "revision": {"type": "integer", "minimum": 1, "maximum": 4096}}, ["task_id", "scope"]),
+        _tool_schema("ithz_task_transition", "Record a revision-bound delegation receipt. Does not launch work.",
+                     {"project": project_prop, "task_id": identity, "scope": identity, "owner": identity,
+                      "operation_id": identity, "expected_head": sha,
+                      "expected_revision": {"type": "integer", "minimum": 0, "maximum": 4095},
+                      "action": {"type": "string", "enum": sorted(tasks.NORMAL)},
+                      "evidence_sha256": sha, "acceptance": {"type": "string", "enum": ["technical", "scientific"]}},
+                     sorted(tasks.FIELDS)),
+    ])
     timed = {"ithz_archive_get_evidence", "ithz_archive_search_context", "ithz_archive_get_context_pack"}
     if storage_profile == "native-archive":
         timed.update(("ithz_search_context", "ithz_focus_context_pack", "ithz_get_context_pack"))
@@ -593,11 +614,23 @@ def call_tool(method: str, params: dict[str, Any], default_project: Path, storag
     if storage_profile == "legacy" and method in {"ithz_search_context", "ithz_focus_context_pack", "ithz_get_context_pack"}:
         if "memory_zone_path" in params or "memory_zone" in params:
             raise RpcError(-32602, "unsupported_zone_for_legacy_index")
-    bind = method not in WORKFLOW_READ_TOOLS | WORKFLOW_WRITE_TOOLS | stream_archive.NAMES and (
+    bind = method not in WORKFLOW_READ_TOOLS | WORKFLOW_WRITE_TOOLS | stream_archive.NAMES | CONTROL_READ | CONTROL_WRITE and (
         method in WRITE_TOOLS or method.startswith("ithz_archive_") or "memory_zone" in params or
         "memory_zone_path" in params or storage_profile == "native-archive")
     with observability.operation(method), generations.scope(), boundaries.project_scope(
             default_project, params, method, archive=bind) as project:
+        if method in CONTROL_READ | CONTROL_WRITE:
+            from . import control, task_lifecycle
+            if method == "ithz_authority_status":
+                return control.status(project)
+            args = {k: v for k, v in params.items() if k != "project"}
+            if method == "ithz_task_status":
+                return task_lifecycle.status(project, **args)
+            return task_lifecycle.transition(project, **args)
+        if method in (WRITE_TOOLS - WORKFLOW_WRITE_TOOLS) | stream_archive.NAMES:
+            from . import control
+            with control.bound(project, "archive"):
+                return _dispatch(method, params, project, storage_profile, server_mode)
         return _dispatch(method, params, project, storage_profile, server_mode)
 
 

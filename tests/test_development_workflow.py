@@ -22,6 +22,8 @@ class DevelopmentWorkflowTests(unittest.TestCase):
         self.base = Path(self.temp.name)
         self.root = self.base / "checkout"
         self.root.mkdir()
+        from host_fixture import permit_existing_workflow_tests
+        permit_existing_workflow_tests(self)
         self.store = self.base / "runtime"
         allowed = patch.dict("os.environ", {"ITHZ_WORKFLOW_STORES": str(self.store)})
         allowed.start()

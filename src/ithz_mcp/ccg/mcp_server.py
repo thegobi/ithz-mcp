@@ -179,6 +179,10 @@ def call_tool(name: str, arguments: dict[str, Any], default_project: Path) -> An
     arguments = rpc.checked_args(tool_schemas(), name, arguments)
     arguments.pop("page_cursor", None)
     with observability.operation(name), generations.scope(), boundaries.project_scope(default_project, arguments, name) as project:
+        if name not in READS:
+            from .. import control
+            with control.bound(project, "ccg"):
+                return _dispatch(name, arguments, project)
         return _dispatch(name, arguments, project)
 
 

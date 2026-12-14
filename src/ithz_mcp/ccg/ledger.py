@@ -10,6 +10,7 @@ from pathlib import Path
 
 from ..boundaries import checked_path
 from ..history import loads
+from ..publication import writer
 from typing import Any, Iterator
 
 from ..canonical_json import dump_pretty, dumps
@@ -37,43 +38,37 @@ def new_case_id() -> str:
 def _atomic_json(path: Path, value: Any) -> None:
     checked_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    tmp.write_text(dump_pretty(value), encoding="utf-8")
-    os.replace(tmp, path)
+    from .broker import _atomic_bytes
+    _atomic_bytes(path, dump_pretty(value).encode("utf-8"))
 
 
 @contextmanager
 def _exclusive_lock(path: Path, timeout_seconds: float = 8.0) -> Iterator[None]:
     checked_path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + timeout_seconds
-    descriptor: int | None = None
-    while descriptor is None:
+    # Keep an exclusive marker for old clients while the OS guard is held.
+    # A previous v1 owner cannot still run under our exclusive .writer guard.
+    # Unknown markers belong to a legacy process and are never removed.
+    with writer(path, timeout_seconds):
+        marker = b"ithz.ccg.writer.v1"
+        flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_TEMPORARY", 0)
+        if os.path.lexists(path):
+            from ..publication import regular_file
+            if (os.name == "nt" or regular_file(path).st_size != len(marker) or path.read_bytes() != marker):
+                raise TimeoutError("ccg_legacy_lock_present")
+            fd = os.open(path, flags)
+        else:
+            fd = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600)
+            if os.write(fd, marker) != len(marker):
+                os.close(fd)
+                raise OSError("ccg_lock_marker_incomplete")
         try:
-            descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            os.write(descriptor, dumps({"pid": os.getpid(), "created_at": utc_now()}).encode("utf-8"))
-        except FileExistsError:
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"ccg_ledger_lock_timeout:{path}")
-            time.sleep(0.05)
-        except PermissionError:
-            # Windows may report an O_EXCL race as EACCES while the competing
-            # handle is not yet observable through Path.exists(). Treat it as
-            # transient contention only on Windows; real persistent denial still
-            # fails closed as a bounded lock timeout.
-            if os.name != "nt":
-                raise
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"ccg_ledger_lock_timeout:{path}")
-            time.sleep(0.05)
-    try:
-        yield
-    finally:
-        os.close(descriptor)
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            pass
+            yield
+        finally:
+            try:
+                if os.name != "nt" and os.path.samestat(path.lstat(), os.fstat(fd)):
+                    path.unlink()
+            finally:
+                os.close(fd)
 
 
 def _validate_safe_payload(payload: Any) -> None:
@@ -91,7 +86,7 @@ class EvidenceLedger:
 
     def initialize(self) -> dict[str, Any]:
         for relative in ("cases", "private", "chambers"):
-            (self.root / relative).mkdir(parents=True, exist_ok=True)
+            checked_path(self.root / relative, self.project).mkdir(parents=True, exist_ok=True)
         return {"schema": LEDGER_SCHEMA, "root": str(self.root), "exists": True}
 
     def case_dir(self, case_id: str) -> Path:
@@ -141,7 +136,8 @@ class EvidenceLedger:
                 "decision_material_hash": evidence.get("decision_material_hash", ""),
             },
         )
-        with checked_path(self.root / "index.jsonl", self.project).open("a", encoding="utf-8", newline="\n") as handle:
+        with _exclusive_lock(self.root / "index.lock"), checked_path(
+                self.root / "index.jsonl", self.project).open("a", encoding="utf-8", newline="\n") as handle:
             handle.write(
                 dumps(
                     {
@@ -176,6 +172,8 @@ class EvidenceLedger:
             event["event_hash"] = stable_json_hash(event)
             with checked_path(path, self.project).open("a", encoding="utf-8", newline="\n") as handle:
                 handle.write(dumps(event) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
         return event
 
     def events(self, case_id: str) -> list[dict[str, Any]]:
@@ -197,8 +195,10 @@ class EvidenceLedger:
 
     def store_role_result(self, case_id: str, result: dict[str, Any]) -> None:
         role = str(result["role"])
+        if not role or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for c in role):
+            raise ValueError("invalid_case_role")
         _validate_safe_payload(result)
-        path = self.case_dir(case_id) / "roles" / f"{role}.json"
+        path = checked_path(self.case_dir(case_id) / "roles" / f"{role}.json", self.project)
         _atomic_json(path, result)
         self.append(
             case_id,

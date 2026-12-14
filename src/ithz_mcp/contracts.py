@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 
 from . import history, observability, protocol
 from .protocol import RpcError, encoded
@@ -16,6 +17,9 @@ PAGED = {"ithz_archive_search_context": "rows", "ithz_search_context": "value",
          "ithz_rag_search": "rows", "ccg_list_cases": "value"}
 STATUSES = ("complete", "empty", "partial", "truncated", "error", "invalid_source", "stale")
 REQUIRED = {
+    "authority_status": "schema protected state frozen action_authorized global_stop_enforced",
+    "task_transition": "task_id state revision scope owner receipt_sha256 action_authorized replayed",
+    "task_status": "task_id state revision scope owner receipt_sha256 action_authorized latest_revision",
     "context_status": "tools", "why_file": "known reasons", "archive_status": "exists archive",
     "archive_zone_status": "active_memory_zone", "archive_memory_index_status": "event_count",
     "workflow_profile_status": "exists", "durable_instruction_status": "exists",
@@ -350,6 +354,9 @@ def classify(exc):
         return "generation_conflict", "stale"
     if isinstance(exc, history.OperationConflict):
         return "operation_content_conflict", "error"
+    from .control import Denied
+    if isinstance(exc, Denied):
+        return str(exc) if re.fullmatch("[a-z_]{3,72}", str(exc)) else "admission_denied", "error"
     if isinstance(exc, ArchiveWriteLockError):
         return "writer_busy", "error"
     if isinstance(exc, PermissionError):

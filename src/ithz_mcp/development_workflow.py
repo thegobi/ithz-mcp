@@ -8,6 +8,7 @@ detect accidental corruption, not malicious rewriting of the whole local store.
 from __future__ import annotations
 
 import copy
+from . import control, history, publication
 import hashlib
 import json
 import os
@@ -159,7 +160,7 @@ def plan(project: Path, contract: dict[str, Any]) -> dict[str, Any]:
     result = {"schema": SCHEMA, "project": str(project.resolve()), "goal": contract["goal"], "contract_hash": digest(contract), "steps": steps,
             "roles_advisory_only": True, "capabilities": capabilities(project), "limits": contract["limits"],
             "repair_loop": {"from": "failed_check_or_actionable_review", "to": "implement", "max_repairs": contract["limits"]["max_repairs"], "requires_changed_snapshot": True, "repeat_finding_stops": True, "invalidate": "all dependent checks and review"},
-            "approval_boundaries": {"plan_confirmation_required": False, "host_authorization_required": True, "local_checks": "Explicit invocation with execution_authorized=true AND allowed_actions includes local_checks; not a security sandbox.", "external_models": "Separate MCP37 export/provider authority; no model invocation by this coordinator.", "final_action": "No execution adapter in v1; ready_for_approval never proves publication, merge or deployment."},
+            "approval_boundaries": {"plan_confirmation_required": False, "host_authorization_required": True, "local_checks": "Requires opt-in, allowed local_checks and an exact one-use operator grant. Process isolation is a host responsibility.", "external_models": "Separate MCP37 export/provider authority; no model invocation by this coordinator.", "final_action": "No execution adapter in v1; ready_for_approval never proves publication, merge or deployment."},
             "next_step": "Host presents this workflow, then prepares only within existing authorization."}
     if len(json.dumps(result).encode()) > 40_000:
         raise ValueError("workflow_plan_too_large_no_truncation")
@@ -277,23 +278,12 @@ def _location(project: Path, workflow_id: str, store_root: Path | None) -> Path:
 
 @contextmanager
 def _lock(location: Path) -> Iterator[None]:
-    """Exclusive process lock; never steals an existing lock based on age."""
-    acquired = []
+    """The OS releases ownership after abrupt exit. Never steal legacy locks."""
     try:
-        for lock in (location.parent / "mutation.lock", location / "mutation.lock"):
-            try:
-                fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            except FileExistsError as exc:
-                raise ValueError("workflow_locked_or_interrupted") from exc
-            acquired.append(lock)
-            with os.fdopen(fd, "w") as handle:
-                handle.write(json.dumps({"pid": os.getpid(), "created_at": time.time()}))
-                handle.flush()
-                os.fsync(handle.fileno())
-        yield
-    finally:
-        for lock in reversed(acquired):
-            lock.unlink(missing_ok=True)
+        with publication.writer(location.parent / "mutation", 0), publication.writer(location / "mutation", 0):
+            yield
+    except publication.ArchiveWriteLockError as exc:
+        raise ValueError("workflow_locked_or_interrupted") from exc
 
 
 def _read(location: Path, project: Path) -> dict[str, Any]:
@@ -301,7 +291,8 @@ def _read(location: Path, project: Path) -> dict[str, Any]:
     try:
         if path.stat().st_size > MAX_STATE_BYTES:
             raise ValueError("workflow_state_too_large")
-        envelope = json.loads(path.read_text(encoding="utf-8"))
+        publication.regular_file(path)
+        envelope = history.loads(path.read_bytes())
         state = envelope["state"]
         if envelope["state_hash"] != digest(state) or state["schema"] != SCHEMA or state["project"] != str(project) or state["workflow_id"] != location.name:
             raise ValueError("workflow_state_integrity_invalid")
@@ -346,7 +337,13 @@ def _write(location: Path, state: dict[str, Any], kind: str, detail: Any = None)
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(name, location / "state.json")
+        # A concurrent STOP can still accept cancellation or outcome evidence,
+        # but must not admit a start or a stale resume.
+        if kind in {"cancelled", "blocked", "check_completed", "check_failed"}:
+            os.replace(name, location / "state.json")
+        else:
+            with control.admit(Path(state["project"]), "workflow", expected=state.get("authority_head", "standalone")):
+                os.replace(name, location / "state.json")
     finally:
         Path(name).unlink(missing_ok=True)
 
@@ -407,6 +404,7 @@ def _view(state: dict[str, Any], location: Path) -> dict[str, Any]:
             "execution": "host_agent_only_no_background_agent_or_external_action_adapter"}
 
 
+@control.protect("workflow")
 def prepare(project: Path, contract: dict[str, Any], store_root: Path | None = None) -> dict[str, Any]:
     project = project.resolve()
     contract = validate_contract(contract)
@@ -424,7 +422,7 @@ def prepare(project: Path, contract: dict[str, Any], store_root: Path | None = N
     workflow_id = "wf_" + uuid.uuid4().hex
     location = _location(project, workflow_id, store_root)
     location.mkdir(parents=True, exist_ok=False)
-    state = {"schema": SCHEMA, "workflow_id": workflow_id, "project": str(project), "contract": contract, "contract_hash": digest(contract),
+    state = {"schema": SCHEMA, "authority_head": control.capture(project, "workflow"), "workflow_id": workflow_id, "project": str(project), "contract": contract, "contract_hash": digest(contract),
              "created_at": time.time(), "state": "planned", "baseline": baseline, "snapshot": baseline, "pending_attempt": None,
              "repairs": 0, "check_runs": 0, "check_receipts": {}, "receipt_history": [], "check_executables": executables, "review_receipt": None, "failed_snapshots": [], "failure_fingerprints": [], "blockers": [], "events": []}
     with _lock(location):
@@ -465,11 +463,13 @@ def status(project: Path, workflow_id: str, store_root: Path | None = None) -> d
     return result
 
 
+@control.protect("workflow")
 def begin_step(project: Path, workflow_id: str, store_root: Path | None = None) -> dict[str, Any]:
     project = project.resolve()
     location = _location(project, workflow_id, store_root)
     with _lock(location):
         state = _read(location, project)
+        control.capture(project, "workflow", expected=state.get("authority_head", "standalone"))
         if state["state"] not in {"planned", "correcting"} or state["pending_attempt"]:
             raise ValueError("workflow_implementation_not_allowed_in_current_state")
         if "local_implementation" not in state["contract"]["allowed_actions"]:
@@ -487,12 +487,14 @@ def begin_step(project: Path, workflow_id: str, store_root: Path | None = None) 
         return _view(state, location)
 
 
+@control.protect("workflow")
 def record_result(project: Path, workflow_id: str, attempt_id: str, store_root: Path | None = None) -> dict[str, Any]:
     """Complete host implementation; never accept a caller's claimed test success."""
     project = project.resolve()
     location = _location(project, workflow_id, store_root)
     with _lock(location):
         state = _read(location, project)
+        control.capture(project, "workflow", expected=state.get("authority_head", "standalone"))
         pending = state["pending_attempt"]
         if state["state"] != "implementing" or not pending or pending["id"] != attempt_id or pending["kind"] != "implementation":
             raise ValueError("workflow_attempt_mismatch")
@@ -536,6 +538,14 @@ def _failed(location: Path, state: dict[str, Any], fingerprint: str, errors: lis
     return _view(state, location)
 
 
+def check_subject(state, check_id):
+    check = next(c for c in state["contract"]["checks"] if c["id"] == check_id)
+    return {"workflow": state["workflow_id"], "attempt": state["check_runs"] + 1,
+            "contract": state["contract_hash"], "snapshot": state["snapshot"]["snapshot_hash"],
+            "executable": state["check_executables"][check_id]["sha256"], "check": digest(check)}
+
+
+@control.protect("workflow")
 def run_check(project: Path, workflow_id: str, check_id: str, execution_authorized: bool = False, store_root: Path | None = None) -> dict[str, Any]:
     """Opt-in registered argv runner, NOT a sandbox or independent authorization."""
     if execution_authorized is not True:
@@ -546,6 +556,7 @@ def run_check(project: Path, workflow_id: str, check_id: str, execution_authoriz
     # the check finishes within its timeout, after which cancel stops future work.
     with _lock(location):
         state = _read(location, project)
+        control.capture(project, "workflow", expected=state.get("authority_head", "standalone"))
         if state["state"] != "checking" or state["pending_attempt"]:
             raise ValueError("workflow_check_not_allowed_in_current_state")
         if "local_checks" not in state["contract"]["allowed_actions"]:
@@ -571,6 +582,9 @@ def run_check(project: Path, workflow_id: str, check_id: str, execution_authoriz
         identity = state["check_executables"][check_id]
         if executable != identity["path"] or _file_hash(Path(executable)) != identity["sha256"]:
             return _block(location, state, ["workflow_check_executable_changed"])
+        subject = check_subject(state, check_id)
+        if not control.configured():
+            raise control.Denied("signed_host_authority_required")
         attempt_id = "attempt_" + uuid.uuid4().hex
         state["pending_attempt"] = {"id": attempt_id, "kind": "local_check", "check_id": check_id, "snapshot_hash": current["snapshot_hash"]}
         state["check_runs"] += 1
@@ -585,7 +599,9 @@ def run_check(project: Path, workflow_id: str, check_id: str, execution_authoriz
         # not an enduring named raw log in the workflow evidence directory.
         with tempfile.TemporaryFile(mode="w+b", dir=evidence) as handle:
             try:
-                process = subprocess.Popen([executable, *check["argv"][1:]], cwd=project, stdout=handle, stderr=subprocess.STDOUT, shell=False)
+                with control.admit(project, "local_check", expected=state.get("authority_head", "standalone"), subject=subject):
+                    process = subprocess.Popen([executable, *check["argv"][1:]], cwd=project, stdout=handle,
+                                               stderr=subprocess.STDOUT, shell=False, env=control.child_environment())
                 deadline = time.monotonic() + timeout
                 while process.poll() is None:
                     if os.fstat(handle.fileno()).st_size > MAX_LOG_BYTES or time.monotonic() >= deadline:
@@ -646,12 +662,14 @@ def run_check(project: Path, workflow_id: str, check_id: str, execution_authoriz
         return _view(state, location)
 
 
+@control.protect("workflow")
 def record_review(project: Path, workflow_id: str, store_root: Path | None = None) -> dict[str, Any]:
     """Revalidate MCP37's own receipt; do not call, retry, or bypass its provider."""
     project = project.resolve()
     location = _location(project, workflow_id, store_root)
     with _lock(location):
         state = _read(location, project)
+        control.capture(project, "workflow", expected=state.get("authority_head", "standalone"))
         if state["state"] != "reviewing" or state["pending_attempt"]:
             raise ValueError("workflow_review_not_allowed_in_current_state")
         current = snapshot(project, state["contract"])
@@ -692,11 +710,13 @@ def record_review(project: Path, workflow_id: str, store_root: Path | None = Non
         return _view(state, location)
 
 
+@control.protect("workflow")
 def resume(project: Path, workflow_id: str, store_root: Path | None = None) -> dict[str, Any]:
     project = project.resolve()
     location = _location(project, workflow_id, store_root)
     with _lock(location):
         state = _read(location, project)
+        control.capture(project, "workflow", expected=state.get("authority_head", "standalone"))
         if state["state"] in {"cancelled", "blocked"}:
             return _view(state, location)
         if state["pending_attempt"] and state["pending_attempt"]["kind"] != "implementation":

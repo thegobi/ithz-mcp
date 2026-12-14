@@ -92,7 +92,7 @@ def load_runtime_trust_policy(project=None) -> dict[str, Any] | None:
             from .control import check_memory_roles
             check_memory_roles(doc, blocked)
         return doc
-    except (OSError, ValueError, TypeError, RecursionError, RuntimeError, OverflowError, KeyError):
+    except (OSError, ValueError, TypeError, RecursionError, RuntimeError, OverflowError, KeyError, AttributeError):
         return None
 
 

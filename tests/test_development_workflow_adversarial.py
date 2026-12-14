@@ -19,6 +19,8 @@ class WorkflowAdversarialTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name) / "project"
         self.root.mkdir()
+        from host_fixture import permit_existing_workflow_tests
+        permit_existing_workflow_tests(self)
         self.store = Path(self.temp.name) / "external-state"
         self.git("init", "-q")
         self.git("config", "user.name", "Workflow fixture")

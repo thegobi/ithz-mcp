@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from .bootstrap_contract import PROJECT_BOOTSTRAP
-from . import generations, history, evidence, observability, verification
+from . import generations, history, evidence, observability, verification, control
 from .observability import current as current_operation
 from .observability import phase as timed_phase
 from .publication import (ArchiveWriteLockError as ArchiveWriteLockError, GenerationConflict, check_generation,
@@ -1265,7 +1265,8 @@ def _update_archive_files_by_repack(
 
 @contextmanager
 def _archive_write_lock(archive: Path, phase: str = "archive_write", wait_seconds: float | None = None):
-    with writer(archive, _archive_lock_wait_seconds() if wait_seconds is None else wait_seconds) as guard:
+    with control.bound(archive.parent, "archive"), writer(
+            archive, _archive_lock_wait_seconds() if wait_seconds is None else wait_seconds) as guard:
         yield guard
 
 
@@ -1313,6 +1314,7 @@ def native_version_info(native_exe: Path) -> dict[str, Any]:
     }
 
 
+@control.protect("archive")
 def build_native_archive(
     project: Path,
     native_exe: str | None = None,
@@ -1383,6 +1385,7 @@ def update_archive_file_bytes(project: Path, archive_inner_path: str, data: byte
 
 
 @generations.consistent
+@control.protect("archive")
 def update_archive_files_bytes(project: Path, updates: dict[str, bytes], native_exe: str | None = None,
                                verify: str = "safe", expected_archive_sha256: str | None = None, *,
                                _repack: str | None = None) -> dict[str, Any]:
@@ -1486,6 +1489,7 @@ def _linked_zones_document(project: Path, native_exe: str | None = None) -> dict
 
 
 @generations.consistent
+@control.protect("archive")
 def archive_link_zone(
     project: Path,
     name: str,
@@ -1648,6 +1652,7 @@ def archive_cross_zone_context_pack(
 
 
 @generations.consistent
+@control.protect("archive")
 def archive_record_cross_zone_event(
     project: Path,
     target_zone: str,
@@ -2341,6 +2346,7 @@ def archive_append_event(
 
 
 @generations.consistent
+@control.protect("archive")
 def archive_append_memory_record(
     project: Path,
     record: dict[str, Any],
@@ -2512,6 +2518,7 @@ def _prepare_appends(event_specs, events, git):
 
 
 @generations.consistent
+@control.protect("archive")
 def archive_append_events(
     project: Path,
     event_specs: list[dict[str, Any]],
@@ -2752,6 +2759,7 @@ def archive_memory_index_status(project: Path, native_exe: str | None = None, me
 
 
 @generations.consistent
+@control.protect("archive")
 def archive_rebuild_derived_indexes(project: Path, native_exe: str | None = None, memory_zone: str = "nearest", memory_zone_path: str | None = None) -> dict[str, Any]:
     active_zone = resolve_memory_zone(project, memory_zone, memory_zone_path)
     active_root = Path(active_zone.active_root)
@@ -2801,6 +2809,7 @@ def archive_rebuild_derived_indexes(project: Path, native_exe: str | None = None
 
 
 @generations.consistent
+@control.protect("archive")
 def archive_compile_memory_synthesis(project: Path, native_exe: str | None = None, memory_zone: str = "nearest", memory_zone_path: str | None = None) -> dict[str, Any]:
     active_zone = resolve_memory_zone(project, memory_zone, memory_zone_path)
     active_root = Path(active_zone.active_root)
@@ -2861,6 +2870,7 @@ def _snapshot_auto_max_archive_bytes() -> int:
 
 
 @generations.consistent
+@control.protect("archive")
 def archive_create_snapshot(
     project: Path,
     label: str = "manual",

@@ -3,7 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-import json
+import tempfile
 import os
 import secrets
 import time
@@ -13,6 +13,9 @@ from typing import Any
 from ..canonical_json import dump_pretty, dumps
 from ..hashing import stable_json_hash
 from .ledger import EvidenceLedger
+from .. import control, history, publication
+from ..boundaries import checked_path
+from ..safety import validate_archive_path
 
 
 TOKEN_SCHEMA = "ccg_capability_token_v1"
@@ -26,11 +29,34 @@ def _b64url_decode(value: str) -> bytes:
     return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
 
 
-def _atomic_json(path: Path, value: Any) -> None:
+def _atomic_bytes(path: Path, data: bytes, *, overwrite=True):
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(dump_pretty(value), encoding="utf-8")
-    os.replace(temporary, path)
+    fd, filename = tempfile.mkstemp(prefix=".ccg-", dir=path.parent)
+    tmp = Path(filename)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if overwrite:
+            os.replace(tmp, path)
+        elif os.name == "nt":
+            os.rename(tmp, path)
+        else:
+            os.link(tmp, path)
+            tmp.unlink()
+        if os.name == "posix":
+            directory = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _atomic_json(path: Path, value: Any) -> None:
+    _atomic_bytes(path, dump_pretty(value).encode("utf-8"))
 
 
 class CapabilityBroker:
@@ -42,21 +68,33 @@ class CapabilityBroker:
         self.private_dir = ledger.root / "private"
         self.key_path = self.private_dir / "signing.key"
 
-    def _key(self) -> bytes:
+    def _key(self, *, create=False) -> bytes:
+        # This shared secret gates only a local demo. Never use as a trust key.
         env_key = os.getenv("CCG_SIGNING_KEY", "")
         if env_key:
             return hashlib.sha256(env_key.encode("utf-8")).digest()
-        self.private_dir.mkdir(parents=True, exist_ok=True)
-        if not self.key_path.exists():
-            encoded = base64.b64encode(secrets.token_bytes(32))
-            descriptor = os.open(self.key_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            try:
-                os.write(descriptor, encoded)
-            finally:
-                os.close(descriptor)
-        return base64.b64decode(self.key_path.read_bytes())
+        key = checked_path(self.key_path, self.project)
+        if not key.exists() and create:
+            with publication.writer(key, 5):
+                if not key.exists():
+                    _atomic_bytes(key, base64.b64encode(secrets.token_bytes(32)), overwrite=False)
+        if not key.exists() or publication.regular_file(key).st_size != 44:
+            raise ValueError("capability_key_missing")
+        raw = base64.b64decode(key.read_bytes(), validate=True)
+        if len(raw) != 32:
+            raise ValueError("capability_key_invalid")
+        return raw
 
     def issue(self, case_id: str, evidence_hash: str, action: dict[str, Any], ttl_seconds: int = 600) -> dict[str, Any]:
+        with control.admit(self.project, "sandbox") as session:
+            target = checked_path(self.ledger.case_dir(case_id) / "token_state.json", self.project)
+            with publication.writer(target, 5):
+                if target.exists():
+                    raise ValueError("capability_already_issued")
+                return self._issue(case_id, evidence_hash, action, ttl_seconds,
+                                   session.head if session else "standalone")
+
+    def _issue(self, case_id, evidence_hash, action, ttl_seconds, head):
         now = int(time.time())
         parameters = action.get("parameters", {})
         if not isinstance(parameters, dict):
@@ -64,19 +102,21 @@ class CapabilityBroker:
         claims = {
             "schema": TOKEN_SCHEMA,
             "case_id": case_id,
+            "project_sha256": control.root_digest(self.project),
+            "epoch_head": head,
             "evidence_hash": evidence_hash,
             "capability": action["capability"],
             "action_hash": stable_json_hash(action),
             "relative_path": str(parameters.get("relative_path", "")),
             "content_hash": hashlib.sha256(str(parameters.get("content", "")).encode("utf-8")).hexdigest(),
-            "allow_overwrite": bool(parameters.get("allow_overwrite", False)),
+            "allow_overwrite": parameters.get("allow_overwrite") is True,
             "issued_at": now,
             "expires_at": now + max(30, min(int(ttl_seconds), 3600)),
             "max_uses": 1,
             "nonce": secrets.token_hex(12),
         }
         body = _b64url_encode(dumps(claims).encode("utf-8"))
-        signature = _b64url_encode(hmac.new(self._key(), body.encode("ascii"), hashlib.sha256).digest())
+        signature = _b64url_encode(hmac.new(self._key(create=True), body.encode("ascii"), hashlib.sha256).digest())
         token = f"{body}.{signature}"
         state = {
             "schema": TOKEN_SCHEMA,
@@ -105,20 +145,31 @@ class CapabilityBroker:
         except ValueError as exc:
             raise ValueError("invalid_capability_token_format") from exc
         expected = hmac.new(self._key(), body.encode("ascii"), hashlib.sha256).digest()
-        if not hmac.compare_digest(_b64url_decode(signature), expected):
+        if not hmac.compare_digest(signature, _b64url_encode(expected)):
             raise ValueError("invalid_capability_token_signature")
         try:
-            claims = json.loads(_b64url_decode(body).decode("utf-8"))
-        except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            claims = history.loads(_b64url_decode(body))
+        except (ValueError, UnicodeDecodeError) as exc:
             raise ValueError("invalid_capability_token_payload") from exc
         if claims.get("schema") != TOKEN_SCHEMA:
             raise ValueError("unsupported_capability_token_schema")
-        if int(claims.get("expires_at", 0)) < int(time.time()):
+        if (claims.get("project_sha256") != control.root_digest(self.project)
+                or not isinstance(claims.get("epoch_head"), str)):
+            raise ValueError("capability_scope_mismatch")
+        if not claims["issued_at"] <= int(time.time()) < claims["expires_at"]:
             raise ValueError("capability_token_expired")
         return claims
 
     def execute_demo_write(self, case_id: str, token: str, relative_path: str, content: str) -> dict[str, Any]:
-        claims = self.decode_and_verify(token)
+        with control.admit(self.project, "sandbox") as session:
+            target = checked_path(self.ledger.case_dir(case_id) / "token_state.json", self.project)
+            with publication.writer(target, 5):
+                claims = self.decode_and_verify(token)
+                if claims["epoch_head"] != (session.head if session else "standalone"):
+                    raise ValueError("capability_stale_mandate")
+                return self._spend(case_id, token, relative_path, content, claims, session)
+
+    def _spend(self, case_id, token, relative_path, content, claims, session):
         if claims.get("case_id") != case_id:
             raise ValueError("capability_case_mismatch")
         if claims.get("capability") != "file.write.sandboxed":
@@ -128,21 +179,20 @@ class CapabilityBroker:
         content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
         if claims.get("content_hash") != content_hash:
             raise ValueError("capability_content_mismatch")
+        validate_archive_path(relative_path)
         relative = Path(relative_path)
         if relative.is_absolute() or ".." in relative.parts or not relative.parts:
             raise ValueError("unsafe_demo_relative_path")
-        sandbox = (self.project / ".ccg-sandbox").resolve()
-        target = (sandbox / relative).resolve()
-        try:
-            target.relative_to(sandbox)
-        except ValueError as exc:
-            raise ValueError("demo_target_outside_sandbox") from exc
-        state_path = self.ledger.case_dir(case_id) / "token_state.json"
-        state = json.loads(state_path.read_text(encoding="utf-8"))
+        sandbox = checked_path(self.project / ".ccg-sandbox", self.project)
+        target = checked_path(sandbox / relative, self.project)
+        state_path = checked_path(self.ledger.case_dir(case_id) / "token_state.json", self.project)
+        state = history.loads(state_path.read_bytes())
         token_hash = hashlib.sha256(token.encode("ascii")).hexdigest()
         if state.get("token_hash") != token_hash:
             raise ValueError("capability_token_not_registered")
-        if state.get("spent"):
+        if state.get("claims_hash") != stable_json_hash(claims) or state.get("schema") != TOKEN_SCHEMA:
+            raise ValueError("capability_claims_mismatch")
+        if state.get("spent") is not False:
             raise ValueError("capability_token_already_spent")
 
         # Spend before the side effect. A crash can deny the action, never make the token reusable.
@@ -165,10 +215,10 @@ class CapabilityBroker:
                 },
             )
             raise ValueError("target_exists_and_overwrite_not_authorized")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        temporary = target.with_suffix(target.suffix + ".ccg-tmp")
-        temporary.write_text(content, encoding="utf-8")
-        os.replace(temporary, target)
+        if session:
+            session.authorize("sandbox", "project", claims["epoch_head"])
+        self.decode_and_verify(token)
+        _atomic_bytes(target, content.encode("utf-8"), overwrite=claims.get("allow_overwrite") is True)
         state["execution_status"] = "completed"
         state["output_hash"] = hashlib.sha256(target.read_bytes()).hexdigest()
         _atomic_json(state_path, state)

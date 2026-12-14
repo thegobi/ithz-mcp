@@ -147,9 +147,16 @@ def writer(target: Path, timeout: float):
         regular_file(guard)
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     pid = os.getpid()
-    with _gate:
-        fd = os.open(guard, flags, 0o600)
-        _fds.add(fd)
+    while True:
+        try:
+            with _gate:
+                fd = os.open(guard, flags, 0o600)
+                _fds.add(fd)
+            break
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(min(.025, max(0, deadline - time.monotonic())))
     try:
         if not os.path.samestat(regular_file(guard), os.fstat(fd)):
             raise ArchiveWriteLockError("archive_lock_object_changed")
@@ -285,7 +292,8 @@ def publish(target: Path, candidate: Path, expected: str | None, verify) -> dict
             raise ArchiveWriteLockError("archive_writer_ownership_lost")
         check_generation(target, expected)
         try:
-            with phase("replace"):
+            from . import control
+            with phase("replace"), control.admit(target.parent, "archive"):
                 from .memory_trust import recheck
                 recheck()
                 if expected is not None:
