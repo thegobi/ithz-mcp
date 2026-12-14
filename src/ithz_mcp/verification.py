@@ -144,6 +144,8 @@ def _workflow(files, doc, events):
     from . import native_archive_store as s
     from .workflow_profiles import workflow_profile_path, _profile_index, safe_workflow_id
     paths = {k for k in files if k.startswith("workflows/profiles/")}
+    if type(doc.get("workflow_profile_count", 0)) is not int:
+        raise ValueError("invalid_workflow_profile_count")
     rows = history.rows(files.get(s.WORKFLOW_PROMPT_LOG_PATH, b""))
     if not paths and s.WORKFLOW_INDEX_PATH not in files:
         if rows:
@@ -236,7 +238,7 @@ def _snapshots(files, doc, events, deep, *, counters=None, warnings=None):
     from . import native_archive_store as s
     index = history.loads(files[s.SNAPSHOT_INDEX_PATH]) if s.SNAPSHOT_INDEX_PATH in files else {}
     snaps = index.get("snapshots", [])
-    if (len(snaps) != doc.get("snapshot_count", 0) or
+    if (type(doc.get("snapshot_count", 0)) is not int or len(snaps) != doc.get("snapshot_count", 0) or
             (snaps and (doc.get("latest_snapshot_id") != snaps[-1].get("snapshot_id") or
                         index.get("snapshot_index_hash") != stable_json_hash({"snapshots": snaps})))):
         raise ValueError("snapshot_index_mismatch")
@@ -319,7 +321,8 @@ def _sources(files, doc, warnings):
     if doc.get("context_units_storage_mode") == "compact" and files["context_units.jsonl"]:
         raise ValueError("unexpected_source_units")
     sources = {k: v for k, v in files.items() if k.startswith("source/")}
-    if (len(sources) != doc.get("source_file_count", 0) or
+    if (type(doc.get("source_file_count", 0)) is not int or type(doc.get("source_bytes", 0)) is not int or
+            len(sources) != doc.get("source_file_count", 0) or
             sum(map(len, sources.values())) != doc.get("source_bytes", 0)):
         raise ValueError("source_inventory_mismatch")
     if sources and not doc.get("source_snapshot_included"):
@@ -342,7 +345,7 @@ def _sources(files, doc, warnings):
 
 def _prompts(rows, doc):
     high = history.prompt_high_water(rows, doc.get("prompt_id_high_water", 0))
-    if (len(rows) != doc.get("prompt_record_count", 0) or
+    if (type(doc.get("prompt_record_count", 0)) is not int or len(rows) != doc.get("prompt_record_count", 0) or
             ("prompt_id_high_water" in doc and high != doc["prompt_id_high_water"])):
         raise ValueError("prompt_inventory_mismatch")
     for row in rows:

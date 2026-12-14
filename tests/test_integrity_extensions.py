@@ -1,6 +1,5 @@
 """Independent regressions for the envelope, source inventory and auxiliary histories."""
 import base64
-import hashlib
 import os
 from pathlib import Path
 import tempfile
@@ -110,6 +109,9 @@ class Extensions(unittest.TestCase):
         store.archive_create_snapshot(self.p)
         files = self.files()
         self.assertEqual(self.inspect(dict(files), True)["snapshot_syntheses_verified"], 1)
+        doc = history.loads(files["manifest.json"])
+        for bad in (True, 1.0, "1"):
+            self.inspect({**files, "manifest.json": encoded({**doc, "snapshot_count": bad})})
         name = "snapshots/snapshot_000001.json"
         snap = history.loads(files[name])
         idx = history.loads(files[store.SNAPSHOT_INDEX_PATH])
