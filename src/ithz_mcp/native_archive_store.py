@@ -3255,7 +3255,7 @@ def native_archive_search(project: Path, query: str, limit: int = 10, native_exe
         observability.sources(r.get("event_id") for r in rows)
         return {**common, "rows": rows, "has_more": more,
                 "total_matches": None if more else len(rows),
-                "fallback_required": not rows, "complete": not more}
+                "truncated": more, "fallback_required": more or not rows, "complete": not more}
 
 
 CURRENT_PROJECTION_SECTIONS = (

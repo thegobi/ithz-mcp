@@ -7,7 +7,7 @@ from typing import Any
 
 
 VERSION = "0.1.0a22"
-BUILD_ID = "public-mcp39-reliability.20261214.3"
+BUILD_ID = "public-mcp39-reliability.20261214.4"
 PACKAGE_NAME = "ithz-mcp"
 PACKAGE_FILENAME = "ithz_mcp-0.1.0a22-py3-none-any.whl"
 PRODUCT = "ITHZ-MCP / ITHZ ContextDB"

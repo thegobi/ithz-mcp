@@ -76,6 +76,20 @@ class ExactEvidence(unittest.TestCase):
     def read(self, identifier, **opts):
         return evidence.get_evidence(self.project, identifier, **opts)
 
+    def test_limited_search_requires_followup(self):
+        small = store.native_archive_search(self.project, "Žilina", 1)
+        self.assertEqual(len(small["rows"]), 1)
+        self.assertTrue(small["has_more"])
+        self.assertFalse(small["complete"])
+        self.assertTrue(small["fallback_required"])
+        self.assertTrue(small["truncated"])
+        large = store.native_archive_search(self.project, "Žilina", 10)
+        self.assertGreater(len(large["rows"]), 1)
+        self.assertFalse(large["has_more"])
+        self.assertTrue(large["complete"])
+        self.assertFalse(large["fallback_required"])
+        self.assertFalse(large["truncated"])
+
     def test_multiline_general_pack_and_metadata_withheld(self):
         pack = store.native_archive_context_pack(self.project, "strata")
         self.assertIn("evt_000003", pack["unicode_warnings"])
