@@ -1,3 +1,11 @@
+## 0.1.0a22 · build 5 · approval draft
+
+Optional [BASIC AUTONOMY](docs/BASIC_AUTONOMY.md) service, portable stdio configuration,
+checkpoint recovery and explicit reconciliation of uncertain effects. The memory profile
+does not start autonomous work. Canonical hash encoding now takes a strict UTF-8 fast
+path with a compatibility fallback. Pin the full build ID and wheel digest, since
+build 4 uses the same package version and filename. No silent archive migration.
+
 # MCP39 • 0.1.0a22 • review candidate
 
 Local evaluation only. Keep the prior runtime and original archive. No release approval is implied.
