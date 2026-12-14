@@ -14,6 +14,7 @@ import os
 import struct
 import tempfile
 import threading
+import unicodedata
 from collections import OrderedDict
 from pathlib import Path
 
@@ -56,6 +57,33 @@ def _put(key, value):
 def clear_cache():
     with _mutex:
         _cache.clear()
+
+
+def dataset_hash(entries: dict[str, bytes]) -> str:
+    """Hash the complete logical inventory, rejecting platform-dependent aliases."""
+    if not 0 < len(entries) <= _MAX_FILES:
+        raise ValueError("invalid inventory size")
+    digest = hashlib.sha256()
+    names, folders = set(), set()
+    left = _MAX_DECODED
+    for name in sorted(entries):
+        validate_archive_path(name)
+        key = unicodedata.normalize("NFC", name).casefold()
+        prefix = key
+        while "/" in prefix:
+            prefix = prefix.rsplit("/", 1)[0]
+            if prefix in names:
+                raise ValueError("archive file shadows directory")
+            folders.add(prefix)
+        if key in names or key in folders:
+            raise ValueError("colliding portable archive paths")
+        names.add(key)
+        raw, data = name.encode(), entries[name]
+        left -= len(data)
+        if left < 0:
+            raise ValueError("inventory decoded over limit")
+        digest.update(struct.pack("<I", len(raw)) + raw + struct.pack("<Q", len(data)) + hashlib.sha256(data).digest())
+    return digest.hexdigest()
 
 
 def decode_verified(data: bytes) -> dict[str, bytes]:
@@ -110,6 +138,7 @@ def bulk_supported(exe: Path) -> bool:
 
 class View:
     def __init__(self, path: Path, exe: Path):
+        self.dataset_sha = None
         self.target = path
         self.exe = exe
         self.scratch = None
@@ -174,6 +203,11 @@ class View:
                     with phase("dataset_integrity"):
                         self._all = decode_verified(result.stdout)
                     _put(self.key, self._all)
+                else:
+                    fields = dict(line.split(b"=", 1) for line in result.stdout.splitlines() if b"=" in line)
+                    if fields.get(b"verify_ok") != b"true":
+                        raise RuntimeError("archive_verify_receipt_missing")
+                    self.dataset_sha = fields.get(b"decoded_sha256", b"").decode("ascii")
             self.verified = True
 
     def inventory(self) -> dict[str, bytes]:
@@ -199,6 +233,8 @@ class View:
                 if left < 0 or len(entries) >= _MAX_FILES or not path.resolve().is_relative_to(out.resolve()):
                     raise ValueError("archive inventory limit")
                 entries[name] = path.read_bytes()
+        if dataset_hash(entries) != self.dataset_sha:
+            raise ValueError("legacy_extracted_inventory_mismatch")
         _put(self.key, entries)
         self._all = entries
         return dict(entries)

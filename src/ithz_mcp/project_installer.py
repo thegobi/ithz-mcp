@@ -498,5 +498,5 @@ def install_project(
     if git["inside_git"] and install_git_driver:
         result["recommended_git_add"].append(".gitattributes")
     result["commit_is_automatic"] = False
-    result["project_ithz_sha256"] = sha256_file(project_archive_path(project))
+    result["project_ithz_sha256"] = status["archive_sha256"]
     return result

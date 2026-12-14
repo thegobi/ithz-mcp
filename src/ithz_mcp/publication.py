@@ -1,7 +1,9 @@
 """Local single-writer transactions. The guard object is permanent, ownership is not."""
 from __future__ import annotations
 
+import ctypes
 import errno
+import sys
 import math
 import os
 import stat
@@ -44,6 +46,30 @@ def generation(path: Path) -> str | None:
 def check_generation(path: Path, expected: str | None):
     if generation(path) != expected:
         raise GenerationConflict("archive hash precondition failed")
+
+
+def require_local_volume(directory: Path):
+    """Refuse shared or unknown lock domains, including Windows drives exported via WSL 9P."""
+    folder = directory.resolve(strict=True)
+    if os.name == "nt":
+        api = ctypes.windll.kernel32
+        volume = ctypes.create_unicode_buffer(32768)
+        ok = api.GetVolumePathNameW(str(folder), volume, len(volume))
+        if ok and api.GetDriveTypeW(volume) in (2, 3, 6):
+            return
+    elif sys.platform.startswith("linux"):
+        info = ctypes.create_string_buffer(1024)
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.statfs(os.fsencode(folder), ctypes.byref(info)) == 0:
+            filesystem = ctypes.c_ulong.from_buffer(info).value & 0xFFFFFFFF
+            # ext*, tmpfs, XFS, Btrfs, overlay, ZFS, F2FS. Never infer from path prefixes.
+            if filesystem in (0xEF53, 0x01021994, 0x58465342, 0x9123683E,
+                              0x794C7630, 0x2FC12FC1, 0xF2F52010):
+                return
+    elif sys.platform == "darwin" and hasattr(os, "ST_LOCAL"):
+        if os.statvfs(folder).f_flag & os.ST_LOCAL:
+            return
+    raise ArchiveWriteLockError("local_archive_writer_required")
 
 
 def _try(fd: int) -> bool:
@@ -102,7 +128,12 @@ def require_owner(target: Path):
 @contextmanager
 def writer(target: Path, timeout: float):
     target = _path(target)
+    ancestor = target.parent
+    while not ancestor.exists() and ancestor.parent != ancestor:
+        ancestor = ancestor.parent
+    require_local_volume(ancestor)
     target.parent.mkdir(parents=True, exist_ok=True)
+    require_local_volume(target.parent)
     guard = target.with_name(target.name + ".writer")
     old = target.with_name(target.name + ".lock")
     if not math.isfinite(timeout) or timeout < 0:
@@ -157,16 +188,56 @@ def _recover_stage(target: Path, fd: int):
         if regular_file(marker).st_size != len(nonce) or marker.read_text("ascii") != nonce:
             return
         allowed = {".owner", "new.ithz", "project.ithz", "project.ithz.writer", "updates.json"}
-        entries = list(folder.iterdir())
-        if len(entries) > len(allowed) or any(p.name not in allowed or not regular_file(p) for p in entries):
-            return
-        for p in entries:
-            if p != marker:
-                p.unlink()
+        expected = set()
+        journal = folder / ".files"
+        if os.path.lexists(journal):
+            if regular_file(journal).st_size > (64 << 20):
+                raise ValueError("invalid cleanup journal")
+            from .safety import validate_archive_path
+            for name in journal.read_text("utf-8").split("\n"):
+                validate_archive_path(name)
+                path = folder / "dataset" / name
+                if not path.is_relative_to(folder / "dataset"):
+                    raise ValueError("invalid recovery path")
+                expected.add(path)
+            allowed.add(".files")
+        files, dirs = [], []
+        pending = [folder]
+        while pending:
+            parent = pending.pop()
+            for item in parent.iterdir():
+                if item == marker:
+                    continue
+                attr = item.lstat()
+                if getattr(attr, "st_file_attributes", 0) & 0x400 or item.resolve(strict=True) != item:
+                    raise ValueError("unsafe recovery object")
+                if stat.S_ISDIR(attr.st_mode):
+                    if not ((expected and item.is_relative_to(folder / "dataset")) or
+                            (parent == folder and re.fullmatch(r"[.]ithz-stage-[0-9]{1,10}-[0-9]{1,10}", item.name))):
+                        raise ValueError("unknown recovery folder")
+                    dirs.append(item)
+                    pending.append(item)
+                else:
+                    regular_file(item)
+                    if not (item in expected or (parent == folder and item.name in allowed) or
+                            (parent.parent == folder and parent.name.startswith(".ithz-stage-") and item.name == "new.ithz")):
+                        raise ValueError("unknown recovery file")
+                    files.append(item)
+                if len(files) + len(dirs) > 500_000:
+                    raise ValueError("recovery limit")
+        for item in files:
+            if item != journal:
+                item.unlink()
+        for item in reversed(dirs):
+            item.rmdir()
+        if journal in files:
+            journal.unlink()
         marker.unlink()
         folder.rmdir()
     except (OSError, ValueError):
-        # Never turn a recovered commit into a failure because cleanup failed.
+        # Do not destroy an unrecognized tree. Preserve the journal for a local operator.
+        if "folder" in locals() and os.path.lexists(folder):
+            raise ArchiveWriteLockError("interrupted_stage_requires_inspection")
         return
 
 
@@ -215,7 +286,19 @@ def publish(target: Path, candidate: Path, expected: str | None, verify) -> dict
         check_generation(target, expected)
         try:
             with phase("replace"):
-                os.replace(candidate, target)
+                if expected is not None:
+                    os.replace(candidate, target)
+                elif os.name == "nt":
+                    os.rename(candidate, target)  # Win32 fails on existing destination.
+                else:
+                    libc = ctypes.CDLL(None, use_errno=True)
+                    if sys.platform == "darwin":
+                        rc = libc.renamex_np(os.fsencode(candidate), os.fsencode(target), 4)
+                    else:
+                        rc = libc.renameat2(-100, os.fsencode(candidate), -100, os.fsencode(target), 1)
+                    if rc != 0:
+                        err = ctypes.get_errno()
+                        raise OSError(err, os.strerror(err))
             break
         except PermissionError as exc:
             if getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == 5:

@@ -156,7 +156,7 @@ def _validate_layer_payloads(name: str, layers: dict[str, Any]) -> list[str]:
     return errors
 
 
-def _merge_events(base: list[dict[str, Any]], ours: list[dict[str, Any]], theirs: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
+def _merge_events(base: list[dict[str, Any]], ours: list[dict[str, Any]], theirs: list[dict[str, Any]], ours_receipts=(), theirs_receipts=()) -> tuple[list[dict[str, Any]], list[str]]:
     conflicts: list[str] = []
     for side, records in (("ours", ours), ("theirs", theirs)):
         if records[:len(base)] != base:
@@ -166,7 +166,15 @@ def _merge_events(base: list[dict[str, Any]], ours: list[dict[str, Any]], theirs
     # Keep every position in our prefix, even repeated identical observations.
     merged = list(ours)
     common = len(base)
+    # Equal row contents are not necessarily the same operation. Retain the full
+    # range of an independently receipted append, including equivalent observations.
+    def identities(chain):
+        return {i: (r["id_hash"], r["request_hash"], r["first"], r["last"], r["events_hash"])
+                for r in chain for i in range(r["first"]-1, r["last"])}
+    left, right = identities(ours_receipts), identities(theirs_receipts)
     while common < min(len(ours), len(theirs)) and ours[common] == theirs[common]:
+        if left.get(common) != right.get(common):
+            break
         common += 1
     for incoming in theirs[common:]:
         event = dict(incoming)
@@ -346,7 +354,9 @@ def git_merge_ithz(base: Path, ours: Path, theirs: Path, out: Path, report: Path
     conflicts.extend(_validate_layer_payloads("base", base_layers))
     conflicts.extend(_validate_layer_payloads("ours", ours_layers))
     conflicts.extend(_validate_layer_payloads("theirs", theirs_layers))
-    merged_events, event_conflicts = _merge_events(base_layers["events"], ours_layers["events"], theirs_layers["events"])
+    merged_events, event_conflicts = ([], []) if conflicts else _merge_events(
+        base_layers["events"], ours_layers["events"], theirs_layers["events"],
+        ours_layers["manifest"].get(history.CHAIN, []), theirs_layers["manifest"].get(history.CHAIN, []))
     conflicts.extend(event_conflicts)
     if any(not side["raw"].startswith(base_layers["raw"]) for side in (ours_layers, theirs_layers)):
         conflicts.append("historical_event_modified:raw_prefix")

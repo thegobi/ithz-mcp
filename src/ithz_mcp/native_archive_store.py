@@ -1148,21 +1148,28 @@ def _write_update_bytes_to_extracted_tree(extracted: Path, updates: dict[str, by
         target.write_bytes(data)
 
 
-def _verify_candidate(path: Path, exe: Path) -> None:
+def _verify_candidate(path: Path, exe: Path) -> str:
+    if path.stat().st_size > generations._MAX_COMPRESSED:
+        raise ValueError("archive exceeds compressed limit")
     result = _run_native_bytes(["--verify", str(path), "--verify=safe"], exe,
                                timeout=_native_update_timeout_seconds())
     if result.returncode or b"verify_ok=true" not in result.stdout.splitlines():
         raise RuntimeError(f"archive_verification_failed:{result.returncode}")
+    return _parse_native_kv(result.stdout.decode("utf-8", "strict")).get("decoded_sha256", "")
 
 
-def _publish(archive: Path, staged: Path, before: str | None, exe: Path) -> dict[str, Any]:
-    receipt = publish(archive, staged, before, lambda p: _verify_candidate(p, exe))
+def _publish(archive: Path, staged: Path, before: str | None, exe: Path, expected_data: str) -> dict[str, Any]:
+    def verify(candidate):
+        if _verify_candidate(candidate, exe) != expected_data:
+            raise ValueError("candidate_inventory_mismatch")
+    receipt = publish(archive, staged, before, verify)
+    receipt["decoded_sha256"] = expected_data
     generations.discard(archive)
     return receipt
 
 
 def _finish_update(archive: Path, candidate: Path, before: str, updates: dict[str, bytes],
-                   result, exe: Path, fallback: str | None = None) -> dict[str, Any]:
+                   result, exe: Path, expected_data: str, fallback: str | None = None) -> dict[str, Any]:
     if result.returncode:
         raise RuntimeError(f"archive_encode_failed:{result.returncode}")
     values = _parse_native_kv(result.stdout.decode("utf-8", "strict"))
@@ -1177,27 +1184,26 @@ def _finish_update(archive: Path, candidate: Path, before: str, updates: dict[st
         "verify_mode": "safe", "update_mode": "extract_repack_fallback" if fallback else values.get("update_mode"),
         "fallback_reason": fallback,
     }
-    receipt.update(_publish(archive, candidate, before, exe))
+    receipt.update(_publish(archive, candidate, before, exe, expected_data))
     return receipt
 
 
 def _update_archive_files_by_repack(
     archive: Path, updates: dict[str, bytes], native_exe: Path, verify: str,
-    archive_sha256_before: str, fallback_reason: str,
+    archive_sha256_before: str, fallback_reason: str, inventory: dict[str, bytes], expected_data: str,
 ) -> dict[str, Any]:
     with stage(archive) as tmp:
-        extracted = tmp / "extracted"
+        extracted = tmp / "dataset"
         candidate = tmp / ARCHIVE_NAME
-        with timed_phase("decode"):
-            result = _run_native_bytes(["--extract", str(archive.absolute()), "--output", str(extracted), "--verify=safe"],
-                                       native_exe, cwd=tmp, timeout=_native_update_timeout_seconds())
-        if result.returncode:
-            raise RuntimeError(f"archive_extract_failed:{result.returncode}")
-        _write_update_bytes_to_extracted_tree(extracted, updates)
+        # Construct exactly the previously verified bytes. Do not trust an extraction
+        # round trip through a platform that may merge two logical names.
+        (tmp / ".files").write_bytes("\n".join(sorted(inventory)).encode("utf-8"))
+        with timed_phase("prepare"):
+            _write_update_bytes_to_extracted_tree(extracted, inventory)
         with timed_phase("compression"):
             result = _run_native_bytes(["--pack-folder", str(extracted), "--archive", str(candidate), "--verify=safe"],
                                        native_exe, cwd=tmp, timeout=_native_update_timeout_seconds())
-        return _finish_update(archive, candidate, archive_sha256_before, updates, result, native_exe, fallback_reason)
+        return _finish_update(archive, candidate, archive_sha256_before, updates, result, native_exe, expected_data, fallback_reason)
 
 
 @contextmanager
@@ -1276,11 +1282,14 @@ def build_native_archive(
             work = Path(tmp)
             manifest = _prepare_dataset(project, work, include_child_zones, index_mode, include_source_snapshot)
             candidate = staging / ARCHIVE_NAME
+            dataset = work / "dataset"
+            expected_data = generations.dataset_hash({file.relative_to(dataset).as_posix(): file.read_bytes()
+                                                       for file in dataset.rglob("*") if file.is_file()})
             result = _run_native_bytes(["--pack-folder", str(work / "dataset"), "--archive", str(candidate), "--verify=safe"],
                                        exe, cwd=staging, timeout=_native_update_timeout_seconds())
             if result.returncode:
                 raise RuntimeError(f"archive_creation_failed:{result.returncode}")
-            receipt = _publish(archive, candidate, None, exe)
+            receipt = _publish(archive, candidate, None, exe, expected_data)
         return {**manifest, **receipt, "archive": str(archive), "archive_sha256": receipt["archive_sha256_after"],
                 "native_exe": str(exe), "verified_safe": True, "created": True,
                 "active_memory_zone": str(archive), "child_zones_included": bool(include_child_zones)}
@@ -1313,6 +1322,7 @@ def update_archive_file_bytes(project: Path, archive_inner_path: str, data: byte
     return {**receipt, "path": archive_inner_path, "input_sha256": hashlib.sha256(data).hexdigest()}
 
 
+@generations.consistent
 def update_archive_files_bytes(project: Path, updates: dict[str, bytes], native_exe: str | None = None,
                                verify: str = "safe", expected_archive_sha256: str | None = None) -> dict[str, Any]:
     archive = project_archive_path(project)
@@ -1331,9 +1341,16 @@ def update_archive_files_bytes(project: Path, updates: dict[str, bytes], native_
             raise FileNotFoundError("missing archive")
         if expected_archive_sha256 is not None and before != expected_archive_sha256:
             raise GenerationConflict("archive hash precondition failed")
+        pinned = generations.view(archive, exe)
+        if pinned.sha != before:
+            raise GenerationConflict("archive changed since snapshot")
+        with timed_phase("expected_inventory"):
+            inventory = pinned.inventory()
+            inventory.update(updates)
+            expected_data = generations.dataset_hash(inventory)
         total = sum(len(data) for data in updates.values())
         if total >= DEFAULT_NATIVE_UPDATE_DIRECT_REPACK_BYTES and not generations.bulk_supported(exe):
-            return _update_archive_files_by_repack(archive, updates, exe, verify, before, "large_update_payload")
+            return _update_archive_files_by_repack(archive, updates, exe, verify, before, "large_update_payload", inventory, expected_data)
         with stage(archive) as tmp:
             with timed_phase("prepare"):
                 candidate = tmp / ARCHIVE_NAME
@@ -1350,11 +1367,12 @@ def update_archive_files_bytes(project: Path, updates: dict[str, bytes], native_
             with timed_phase("decode_compress_and_verify"):
                 result = _run_native_bytes(["--update-files", str(candidate), "--input", str(payload), "--verify=safe"],
                                            exe, cwd=tmp, timeout=_native_update_timeout_seconds())
-            if result.returncode == 124:
-                # The killed child could have changed its candidate. Never reuse it.
-                check_generation(archive, before)
-                return _update_archive_files_by_repack(archive, updates, exe, verify, before, "native_update_files_timeout")
-            return _finish_update(archive, candidate, before, updates, result, exe)
+            if result.returncode != 124:
+                return _finish_update(archive, candidate, before, updates, result, exe, expected_data)
+        # Close the first stage before assigning the recovery marker to the second.
+        check_generation(archive, before)
+        return _update_archive_files_by_repack(archive, updates, exe, verify, before, "native_update_files_timeout",
+                                               inventory, expected_data)
 
 
 def _load_archive_json_optional(project: Path, archive_inner_path: str, default: Any, native_exe: str | None = None) -> Any:
@@ -2390,6 +2408,8 @@ def archive_append_events(
     active_zone = resolve_memory_zone(project, memory_zone, memory_zone_path)
     active_root = Path(active_zone.active_root)
     if not project_archive_path(active_root).exists():
+        if expected_archive_sha256 is not None:
+            raise GenerationConflict("archive hash precondition failed: missing archive")
         build_native_archive(active_root, native_exe)
     exe = locate_native_ithz(native_exe)
     git = _archive_safe_git_metadata(git_status(active_root)) if include_git else None
@@ -2521,7 +2541,7 @@ def archive_append_events(
             update = update_archive_files_bytes(active_root, updates, str(exe), "safe", current_hash)
         except GenerationConflict as exc:
             last_error = exc
-            if expected_archive_sha256 is not None or extra_updates or attempt == 7:
+            if extra_updates or attempt == 7:
                 raise
             generations.discard(path)
             time.sleep(min(.002 * 2**attempt, .125))
