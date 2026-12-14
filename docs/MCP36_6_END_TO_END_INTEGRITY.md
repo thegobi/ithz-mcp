@@ -1,3 +1,5 @@
+> MCP39 update. This page describes an earlier release. For current prerequisites, scoped grants, STOP and migration read [the operator guide](MCP39.md). A local flag alone cannot authorize an external request or a workflow check.
+
 # MCP36.6: integrity through the final model context
 
 MCP36.6 / `0.1.0a16` repairs three gaps identified in the MCP36.5 public core. A valid signature is useful only when the verified content is the content subsequently displayed and reviewed.

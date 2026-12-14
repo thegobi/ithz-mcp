@@ -1,3 +1,14 @@
+# MCP39 • 0.1.0a22 • review candidate
+
+Local evaluation only. Keep the prior runtime and original archive. No release approval is implied.
+
+* Use single-generation reads and verified, same-volume writes. Repeated receipted operations preserve identity.
+* Strict UTF-8 framing, per-tool contracts, status, budget and pagination metadata are available. Follow the receipt of a queued checkpoint.
+* Exact references precede lexical matches. Corrections append to history. Claim activation and task admission have separate controls.
+* Review trust custody, independent witnesses, platform limitations, client migration and rollback in the [MCP39 guide](docs/MCP39.md). Archive v1 stays readable. Older writers must not operate on a newly committed generation.
+
+## Earlier releases
+
 # ITHZ-MCP 38 (`0.1.0a21`)
 
 MCP38 adds task-intake workflow planning and an opt-in bounded local coordinator. A host can propose the steps, roles, dependencies, checks and repair paths before implementation, then hand off evidence tied to the actual checkout.

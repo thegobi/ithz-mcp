@@ -1,4 +1,8 @@
-# ITHZ-MCP 38 public core
+# ITHZ MCP39 • 0.1.0a22
+
+Read the [release and operator guide](docs/MCP39.md) before installation. This candidate uses local single-generation storage, explicit operation receipts and scoped admission. Older instructions below are background only. New authorized work requires a fresh host decision. Do not mix writers.
+
+## Background
 
 ITHZ-MCP is a local-first project-memory server for AI coding agents. MCP36 adds source-bound memory influence receipts, typed evidence views and deterministic safety checks. MCP36.4 adds an explicitly enabled, bounded shadow canary for evaluating those controls before they are trusted on consequential work.
 
@@ -33,7 +37,7 @@ MCP36.5 separates source binding, signed evidence support and activation authori
 - Canary cases are fixed to `analysis.read`, require an independent cross-lab opponent and complete usage telemetry, mint no capability token and are not mirrored into `project.ithz`.
 - A local kill switch pauses new canary cases while preserving existing receipts.
 
-MCP38 remains alpha software. A passing canary is review evidence, not permission to deploy, publish, send messages, change payments or perform another external action.
+MCP39 remains alpha software. A passing canary is review evidence, not permission to deploy, publish, send messages, change payments or perform another external action.
 
 ## Install from the GitHub release
 
@@ -41,7 +45,7 @@ Download the wheel and `SHA256SUMS.txt` from the release, verify the checksum, t
 
 ```powershell
 py -m venv .venv
-.\.venv\Scripts\python -m pip install .\ithz_mcp-0.1.0a21-py3-none-any.whl
+.\.venv\Scripts\python -m pip install .\ithz_mcp-0.1.0a22-py3-none-any.whl
 .\.venv\Scripts\ithz-mcp version
 ```
 
@@ -49,7 +53,7 @@ Linux/macOS:
 
 ```bash
 python3 -m venv .venv
-./.venv/bin/python -m pip install ./ithz_mcp-0.1.0a21-py3-none-any.whl
+./.venv/bin/python -m pip install ./ithz_mcp-0.1.0a22-py3-none-any.whl
 ./.venv/bin/ithz-mcp version
 ```
 

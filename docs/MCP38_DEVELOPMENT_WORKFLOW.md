@@ -1,3 +1,5 @@
+> MCP39 update. This page describes an earlier release. For current prerequisites, scoped grants, STOP and migration read [the operator guide](MCP39.md). A local flag alone cannot authorize an external request or a workflow check.
+
 # MCP38: task planning and bounded local development workflow
 
 Version: `0.1.0a21`, build `public-mcp38-development-workflow.20260928.1`.

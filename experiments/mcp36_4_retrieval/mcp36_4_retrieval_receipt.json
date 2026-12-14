@@ -1,6 +1,6 @@
 {
   "external_models": false,
-  "fixture": "C:\\work\\ITHKOR\\ithz_mcp\\fixtures\\mcp36_4_retrieval_labels.json",
+  "fixture": "fixtures/mcp36_4_retrieval_labels.json",
   "labels": "synthetic fixture labels; not independent annotation",
   "metrics": {
     "dev:deterministic": {

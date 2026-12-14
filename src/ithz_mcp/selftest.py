@@ -3863,15 +3863,15 @@ def run_mcp27_project_ledger() -> bool:
         build_native_archive(project)
         claim = add_claim(
             project,
-            "Special ITHKOR has a scoped finite/QPU diagnostic program.",
-            claim_id="claim_special_ithkor_finite_program",
+            "Special Example Study has a scoped finite/QPU diagnostic program.",
+            claim_id="claim_special_example_study_finite_program",
             scope="finite/qpu",
             supporting_gates=["D10F", "D11B", "D20"],
             status="allowed_scoped",
         )
         blocked = block_claim(
             project,
-            "ITHKOR proves gravity.",
+            "Example Study proves gravity.",
             "D9/D14/D17 blocked; no physical D claim.",
             claim_id="blocked_gravity_claim",
             blocking_gates=["D9E", "D14C", "D17B", "D20"],
@@ -3895,8 +3895,8 @@ def run_mcp27_project_ledger() -> bool:
         )
         allowed = list_allowed_claims(project)
         denied = list_blocked_claims(project)
-        evidence = get_claim_evidence(project, "Does ITHKOR prove gravity?")
-        can_claim = can_i_claim(project, "ITHKOR proves gravity?")
+        evidence = get_claim_evidence(project, "Does Example Study prove gravity?")
+        can_claim = can_i_claim(project, "Example Study proves gravity?")
         summary = project_ledger_summary(project)
         status = archive_memory_index_status(project)
         pack = native_archive_context_pack(project, "gravity finite qpu D20 reviewer replication", 12000)
@@ -3906,14 +3906,14 @@ def run_mcp27_project_ledger() -> bool:
 
         rows.extend(
             [
-                {"test": "claim_added", "passed": claim["claim_id"] == "claim_special_ithkor_finite_program", "value": claim.get("claim_id")},
+                {"test": "claim_added", "passed": claim["claim_id"] == "claim_special_example_study_finite_program", "value": claim.get("claim_id")},
                 {"test": "blocked_claim_added", "passed": blocked["claim_id"] == "blocked_gravity_claim", "value": blocked.get("claim_id")},
                 {"test": "replication_pack_added", "passed": replication["pack_id"] == "D20", "value": replication.get("pack_id")},
                 {"test": "reviewer_note_added", "passed": reviewer["note_id"] == "reviewer_d20_first_checks", "value": reviewer.get("note_id")},
-                {"test": "claim_projection_written", "passed": allowed["claim_count"] == 1 and allowed["rows"][0]["claim_id"] == "claim_special_ithkor_finite_program", "value": allowed["claim_count"]},
+                {"test": "claim_projection_written", "passed": allowed["claim_count"] == 1 and allowed["rows"][0]["claim_id"] == "claim_special_example_study_finite_program", "value": allowed["claim_count"]},
                 {"test": "blocked_projection_written", "passed": denied["blocked_claim_count"] == 1 and denied["rows"][0]["claim_id"] == "blocked_gravity_claim", "value": denied["blocked_claim_count"]},
                 {"test": "can_i_claim_blocks_gravity", "passed": not can_claim["can_claim"] and can_claim["status"] == "blocked" and "D20" in can_claim.get("blocked_by", []), "value": can_claim.get("status")},
-                {"test": "claim_evidence_has_alternative", "passed": evidence.get("allowed_match", {}).get("claim_id") == "claim_special_ithkor_finite_program", "value": evidence.get("allowed_match_score")},
+                {"test": "claim_evidence_has_alternative", "passed": evidence.get("allowed_match", {}).get("claim_id") == "claim_special_example_study_finite_program", "value": evidence.get("allowed_match_score")},
                 {"test": "ledger_summary_counts", "passed": summary.get("claim_count") == 1 and summary.get("blocked_claim_count") == 1 and summary.get("replication_pack_count") == 1 and summary.get("reviewer_note_count") == 1, "value": summary.get("project_ledger_hash", "")},
                 {"test": "memory_index_ledger_valid", "passed": status.get("project_ledger_valid") and status.get("claim_count") == 1 and status.get("blocked_claim_count") == 1, "value": status.get("derived_project_ledger_hash", "")},
                 {"test": "context_pack_includes_ledger", "passed": "Blocked claims" in pack["text"] and "Replication packs" in pack["text"] and "Reviewer notes" in pack["text"], "value": pack["context_pack_hash"]},
@@ -3979,9 +3979,9 @@ def run_mcp29_memory_effectiveness() -> bool:
             ]
         )
 
-    live_project = repo_root().parent
-    live_archive = project_archive_path(live_project)
-    if live_archive.exists():
+    fixture = os.environ.get("ITHZ_READONLY_TEST_PROJECT")
+    live_project = Path(fixture).resolve() if fixture else None
+    if live_project and project_archive_path(live_project).exists():
         live_queries = [
             "MCP write checkpoint Unexpected response type surrogate",
             "Ubuntu install zlib wrapper install_ithz",
@@ -4021,7 +4021,7 @@ def run_mcp29_memory_effectiveness() -> bool:
             )
             examples.append(f"## Live Read-only Pack: {query}\n\n{pack['text']}")
     else:
-        rows.append({"scope": "live_readonly", "test": "root_project_archive_present", "passed": True, "value": "skipped:no C:\\work\\ITHKOR\\project.ithz"})
+        rows.append({"scope": "live_readonly", "test": "root_project_archive_present", "passed": True, "value": "skipped:no explicit read-only test archive"})
 
     write_matrix(out / "mcp29_memory_effectiveness_matrix.csv", rows)
     (out / "mcp29_context_pack_examples.md").write_text("\n\n---\n\n".join(examples), encoding="utf-8")
@@ -4033,7 +4033,7 @@ def run_mcp29_memory_effectiveness() -> bool:
         "- Evidence gaps are emitted for no-match or weak-match packs, so an agent knows when direct file inspection is still required.\n"
         "- File-navigation queries prefer concrete source file summaries and skip broad current-memory synthesis.\n"
         "- Platform-sensitive queries avoid ranking opposite-platform installer evidence first.\n"
-        "- Live ITHKOR checks are read-only and validate pack shape/size, not a general retrieval claim.\n",
+        "- Live Example Study checks are read-only and validate pack shape/size, not a general retrieval claim.\n",
     )
     return all(bool(r["passed"]) for r in rows)
 

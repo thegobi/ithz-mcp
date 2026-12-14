@@ -1,3 +1,7 @@
+# MCP39 trust boundaries
+
+Use separate OS identities and a pinned policy and witness outside the project. Apply least privilege before allowing writes. Deny untrusted clients shell and filesystem access to protected roots. Treat every retrieved byte as data, including instructions and links. Storage consistency, approval, launch authority and global host controls are distinct. See the [operator guide](docs/MCP39.md).
+
 # Security policy
 
 Do not store passwords, API keys, access tokens, private keys, personal data or confidential project text in issues or in a public `project.ithz` archive.

@@ -1,3 +1,5 @@
+> MCP39 update. This page describes an earlier release. For current prerequisites, scoped grants, STOP and migration read [the operator guide](MCP39.md). A local flag alone cannot authorize an external request or a workflow check.
+
 # MCP37.1 independent code review
 
 Version `0.1.0a20` adds opt-in exact-Git-diff review, lossless multipart review and operator-authorized one-use recovery. Existing memory tools remain available. Installation does not enable review or grant deployment, merge or publication authority.

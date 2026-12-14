@@ -1,3 +1,5 @@
+> MCP39 update. This page describes an earlier release. For current prerequisites, scoped grants, STOP and migration read [the operator guide](MCP39.md). A local flag alone cannot authorize an external request or a workflow check.
+
 # MCP36.5: evidence, support and authority
 
 Release candidate: `0.1.0a15`. This maintenance release closes the four reviewed MCP36.4 gaps while retaining legacy entry points and append-only archives.

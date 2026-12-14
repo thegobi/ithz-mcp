@@ -5,3 +5,6 @@ include experiments/mcp36_4_retrieval/run_benchmark.py
 include experiments/mcp36_4_retrieval/mcp36_4_retrieval_receipt.json
 
 recursive-include templates *.md
+
+include docs/MCP39_API.json
+recursive-include tests *.py *.json
