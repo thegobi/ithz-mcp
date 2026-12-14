@@ -5,7 +5,7 @@ host may submit a specific, short local enqueue through dispatch_once().
 """
 from __future__ import annotations
 
-import sqlite3
+import copy
 
 from . import control as c, history, policies, task_lifecycle as tasks
 from .hashing import stable_json_hash as digest
@@ -92,8 +92,16 @@ def admit_transition(h, rows, req, extension):
         action = SPECIAL[step]
         h.authorize(action, scope, req["expected_head"])
         c._redact(c._spend, h, action, scope, transition_subject(req, context))
-    if step == "stop_ack":
-        require(rows[-1]["epoch_head"] == h.head, "stop_checkpoint_outdated")
+    # The latest checkpoint remains inert across repeated STOP publications.
+    # stop_ack always needs the current head and a fresh supervisor check.
+    _capacity(step, req["expected_revision"])
+
+
+def _capacity(step, revision):
+    # Leave space for a drain pair and terminal cancellation/review.
+    limit = {"stop_checkpoint": 4094, "stop_ack": 4095, "cancel": 4095,
+             "complete": 4093, "approve": 4095}.get(step, 4092)
+    require(revision < limit, "rollover_required")
 
 
 def transition(project, request, context=None):
@@ -101,7 +109,8 @@ def transition(project, request, context=None):
 
 
 def _transition(project, request, context, *, service_ack):
-    req = history.strict_value(dict(request))
+    req, context = copy.deepcopy((request, context))
+    req = history.strict_value(dict(req))
     step = req.get("action")
     if step in {"checkpoint", "recover"}:
         tasks._validate({**req, "action": "block"})
@@ -137,6 +146,7 @@ def _transition(project, request, context, *, service_ack):
 
 def acknowledge_stop(project, request, is_quiescent):
     """Host only. The callback checks a supervisor's actual process registry."""
+    request = copy.deepcopy(request)
     require(request["action"] == "stop_ack" and is_quiescent(request["task_id"]) is True,
             "work_still_running")
     return _transition(project, request, None, service_ack=True)
@@ -167,6 +177,7 @@ def dispatch_once(project, subject, enqueue):
     enqueue receives only validated data. It must not wait for a remote result.
     A receipt proves acceptance by the queue, not completion of downstream work.
     """
+    subject = copy.deepcopy(subject)
     policies.require_fields(subject, {"task_id", "scope", "revision", "expected_head", "route",
                                       "effect_id", "payload_sha256", "checkpoint_sha256"})
     subject = history.strict_value(dict(subject))
@@ -214,6 +225,7 @@ def dispatch_once(project, subject, enqueue):
 
 def reconcile(project, decision):
     """Review of an uncertain outcome requires independent evidence and a single-use grant."""
+    decision = copy.deepcopy(decision)
     policies.require_fields(decision, {"effect_id", "scope", "expected_head", "outcome", "proof"})
     scope = policies.identifier(decision["scope"])
     effect = policies.identifier(decision["effect_id"])
@@ -226,4 +238,27 @@ def reconcile(project, decision):
         c._redact(c._spend, h, "review", scope, decision)
         _finish(h, effect, decision["outcome"], decision["proof"])
         h.authorize("review", scope, decision["expected_head"])
+        h.db.commit()
+
+
+def resolve_at_stop(project, signed):
+    """External operator receipt only. Never permits dispatch or a new mandate."""
+    signed = copy.deepcopy(signed)
+    with c.locked(project) as h:
+        ready(h)
+        body = c._redact(c._signed, h.profile, signed, c.GRANT)
+        policies.require_fields(body, {"schema", "project_id", "root_sha256", "purpose", "head",
+                                       "actor", "effect_id", "binding", "scope", "outcome", "proof"})
+        require(body["purpose"] == "ithz.resolve-stopped.v1" and body["actor"] == h.actor,
+                "invalid_reconciliation_purpose")
+        effect = policies.identifier(body["effect_id"])
+        head = policies.digest(body["head"])
+        scope = policies.identifier(body["scope"])
+        h.authorize("stop_ack", scope, head)
+        row = h.db.execute("SELECT actor,scope,binding FROM basic_effects WHERE id=?", (effect,)).fetchone()
+        require(row and row[1:] == (scope, policies.digest(body["binding"]))
+                and row[0].casefold() != h.actor.casefold(), "external_review_required")
+        h.db.execute("BEGIN IMMEDIATE")
+        _finish(h, effect, body["outcome"], body["proof"])
+        h.authorize("stop_ack", scope, head)
         h.db.commit()
