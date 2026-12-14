@@ -99,7 +99,7 @@ def admit_transition(h, rows, req, extension):
 
 def _capacity(step, revision):
     # Leave space for a drain pair and terminal cancellation/review.
-    limit = {"stop_checkpoint": 4094, "stop_ack": 4095, "cancel": 4095,
+    limit = {"stop_checkpoint": 4094, "stop_ack": 4095, "cancel": 4096,
              "complete": 4093, "approve": 4095}.get(step, 4092)
     require(revision < limit, "rollover_required")
 

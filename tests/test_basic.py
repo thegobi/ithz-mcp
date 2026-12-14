@@ -312,3 +312,34 @@ class TestBasic(unittest.TestCase):
                 b._capacity(step,revision)
         for step, revision in [("stop_checkpoint",4092),("stop_ack",4093),("cancel",4094),("approve",4094)]:
             b._capacity(step,revision)
+
+    def test_revision_limit_with_stop(self):
+        # Seed the repetitive prefix as a complete hash chain, then exercise
+        # the last four real writes with full history validation.
+        import json
+        f = self.f
+        f.running()
+        with c.locked(self.p) as h:
+            db=h.db
+            row=t._history(db,"example-task")[-1]
+            prev=row.pop("receipt_sha256")
+            db.execute("BEGIN IMMEDIATE")
+            for n in range(6,4093):
+                req=f.req("checkpoint",n-1)
+                row.update(previous=prev,revision=n,action="checkpoint",
+                           evidence_sha256=f.ctx["checkpoint_sha256"],operation_hash=digest({"id":req["operation_id"]}),
+                           request_sha256=digest({"actor":h.actor,"request":req,"context":f.ctx,"profile":b.SCHEMA}))
+                prev=digest(row)
+                db.execute("INSERT INTO transitions VALUES(?,?,?,?,?)",
+                           (row["operation_hash"],row["task_id"],n,json.dumps(row),prev))
+            db.execute("UPDATE task_heads SET rev=4092,digest=? WHERE task=?",(prev,row["task_id"]))
+            db.commit()
+        with self.assertRaises(c.Denied):
+            f.record("checkpoint",4092)
+        f.record("complete",4092)
+        f.h.advance("STOP")
+        f.record("stop_checkpoint",4093)
+        b.acknowledge_stop(self.p, f.req("stop_ack",4094), lambda _:True)
+        terminal=f.record("cancel",4095)
+        self.assertEqual((terminal["revision"],terminal["state"]),(4096,"cancelled"))
+        self.assertEqual(b.checkpoint(self.p,"example-task","work")["revision"],4096)
