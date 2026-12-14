@@ -10,7 +10,7 @@ import subprocess
 import uuid
 from pathlib import Path
 
-from . import observability
+from . import observability, publication, control
 from .boundaries import _check_state
 from .native_archive_store import _native_subprocess_kwargs, _run_native_bytes, _run_native_stdin, locate_native_ithz
 
@@ -45,7 +45,7 @@ def _add(args, params, folder, exe, root):
         if not isinstance(encoded, str):
             raise ValueError("data_base64 must be a string")
         if len(encoded) <= BLOCK:
-            return _run_native_stdin([*args, name, "-"], exe, base64.b64decode(encoded, validate=True), cwd=root)
+            return _run_native_stdin([*args, name, "-"], exe, base64.b64decode(encoded, validate=True), cwd=root, timeout=180)
     command = [str(exe), *args, name, "-"]
     if encoded is None:
         key = params["inbox_sha256"]
@@ -53,7 +53,7 @@ def _add(args, params, folder, exe, root):
         # the actual bytes being archived before it commits the part.
         with _open_inbox(folder / "inbox", key) as source:
             return subprocess.run([*command, "--expect-sha256", key], stdin=source,
-                                  cwd=root, capture_output=True, **_native_subprocess_kwargs())
+                                  cwd=root, capture_output=True, timeout=180, **_native_subprocess_kwargs())
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           cwd=root, **_native_subprocess_kwargs()) as proc:
         pipe, proc.stdin = proc.stdin, None
@@ -79,13 +79,21 @@ def _add(args, params, folder, exe, root):
 
         with ThreadPoolExecutor(max_workers=1) as pool:
             fed = pool.submit(feed)
-            stdout, stderr = proc.communicate()
+            try:
+                stdout, stderr = proc.communicate(timeout=180)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                raise
             fed.result()
         return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
 
 
 def dispatch(method: str, project: Path, params: dict) -> dict:
     root = project.resolve(strict=True)
+    if method not in NAMES:
+        raise ValueError("unknown_stream_method")
+    epoch = control.capture(root, "archive")
     parent = root / ".ithz-streams"
     if parent.resolve() != parent:
         raise ValueError("stream workspace cannot be redirected")
@@ -101,7 +109,15 @@ def dispatch(method: str, project: Path, params: dict) -> dict:
     folder = parent / session
     if folder.resolve() != folder:
         raise ValueError("stream session cannot be redirected")
-    _check_state(root, folder)
+    if op != "begin" and not folder.is_dir():
+        raise ValueError("unknown_stream_session")
+    with publication.writer(folder, 10):
+        control.capture(root, "archive", expected=epoch)
+        _check_state(root, folder)
+        return _locked_stream(op, session, folder, params, exe, root)
+
+
+def _locked_stream(op, session, folder, params, exe, root):
     info = observability.current()
     if info is not None:
         info["stream_session_hash"] = hashlib.sha256(session.encode("ascii")).hexdigest()
@@ -109,7 +125,7 @@ def dispatch(method: str, project: Path, params: dict) -> dict:
     if op == "add":
         result = _add(args, params, folder, exe, root)
     else:
-        result = _run_native_bytes(args, exe, cwd=root)
+        result = _run_native_bytes(args, exe, cwd=root, timeout=180)
     if result.returncode:
         raise ValueError(result.stderr.decode(errors="replace").strip() or "native stream operation failed")
     fields = dict(line.split("=", 1) for line in result.stdout.decode().splitlines() if "=" in line)

@@ -248,7 +248,7 @@ def _focus(
         raise ValueError("max_bytes must be greater than or equal to target_bytes")
     source_text = str(source_pack.get("text", ""))
     source_bytes = _byte_len(source_text)
-    source_truncated = "[truncated" in source_text.lower()
+    source_truncated = bool(source_pack.get("truncated")) or "[truncated" in source_text.lower()
     source_hash = _source_hash(source_pack)
     query_terms = set(_terms(query))
     rows = _pack_rows(source_text, query)
@@ -259,21 +259,34 @@ def _focus(
     source_has_no_query_evidence = bool(query_terms) and not source_covered_terms
 
     if source_bytes <= target_bytes:
+        # Keep headings and non-evidence lines intact. A score or repeated
+        # presentation is not another observation. Never collapse other IDs.
+        seen, kept = set(), []
+        for line in source_text.splitlines(keepends=True):
+            keys = evidence.cited_events(line)
+            if keys:
+                citation = (keys[0], " ".join(line.split("): ", 1)[-1].split()))
+                if citation in seen:
+                    continue
+                seen.add(citation)
+            kept.append(line)
+        compact = "".join(kept)
+        actual = _byte_len(compact)
         result = {
             "schema": FOCUS_PACK_SCHEMA,
-            "text": source_text,
-            "bytes": source_bytes,
+            "text": compact,
+            "bytes": actual,
             "source_pack_bytes": source_bytes,
             "source_pack_truncated": source_truncated,
-            "bytes_saved_vs_source": 0,
-            "estimated_tokens": math.ceil(source_bytes / 4),
-            "estimated_tokens_saved_vs_source": 0,
+            "bytes_saved_vs_source": source_bytes - actual,
+            "estimated_tokens": math.ceil(actual / 4),
+            "estimated_tokens_saved_vs_source": math.ceil(source_bytes / 4) - math.ceil(actual / 4),
             "target_bytes": target_bytes,
-            "budget_used": source_bytes,
+            "budget_used": actual,
             "budget_tier": "source_already_compact",
             "escalated": False,
             "escalation_reason": None,
-            "fallback_required": source_evidence_count == 0 or source_has_no_query_evidence,
+            "fallback_required": source_truncated or source_evidence_count == 0 or source_has_no_query_evidence,
             "query_term_coverage": 0.0 if source_has_no_query_evidence else 1.0,
             "selected_files": list(source_pack.get("selected_files", [])),
             "source_pack_hash": source_hash,

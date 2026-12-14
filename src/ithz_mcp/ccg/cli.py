@@ -119,6 +119,21 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    from .. import control
+    if args.command == "mcp-server":
+        serve_stdio(Path(args.project).resolve(), read_only=control.frozen())
+        return 0
+    if control.frozen():
+        raise control.Denied("host_frozen_use_read_only_server")
+    if control.configured():
+        if args.command == "settings":
+            raise control.Denied("administrative_ui_requires_separate_custody")
+        with control.bound(Path(args.project).resolve(), "ccg"):
+            return _execute(args)
+    return _execute(args)
+
+
+def _execute(args):
     if args.command == "settings":
         from .settings_server import run_settings_server
 
@@ -140,9 +155,6 @@ def main(argv: list[str] | None = None) -> int:
         result = EvidenceLedger(project).verify(args.case_id)
         _print(result)
         return 0 if result["valid"] else 2
-    if args.command == "mcp-server":
-        serve_stdio(project)
-        return 0
     backend = _backend(args)
     if args.command == "canary-run" and isinstance(backend, ScriptedBackend):
         gemini = ScriptedBackend("scripted-gemini-canary")

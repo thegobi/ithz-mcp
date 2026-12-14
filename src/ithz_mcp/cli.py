@@ -1929,6 +1929,15 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        from . import control
+        if control.frozen() and args.func.__name__ not in {
+                "command_mcp_server", "command_ccg_mcp_server", "command_version", "command_verify_content", "command_archive_status",
+                "command_archive_search_context", "command_archive_get_context_pack",
+                "command_archive_zone_status", "command_archive_memory_index_status"}:
+            # The server enforces its own read-only catalog. Unclassified
+            # one-shot legacy commands are not safe to run on a frozen host.
+            if getattr(args, "command", "") != "mcp-server":
+                raise control.Denied("host_frozen_use_read_only_server")
         return args.func(args)
     except Exception as exc:
         print(f"error: {exc}".encode("utf-8", "backslashreplace").decode("utf-8"), file=sys.stderr)

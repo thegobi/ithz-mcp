@@ -192,6 +192,10 @@ def describe_delivery(data, method, info, args, offset, more, count, next_cursor
         state = "stale"
     elif shortened:
         state = "truncated"
+    elif (count == 0 and data.get("complete") is True and not data.get("missing_evidence")
+          and method in {"ithz_archive_search_context", "ithz_search_context"}):
+        # Search completed with no rows. Fallback is advice, not a missing page.
+        state = "empty"
     elif partial:
         state = "partial"
     elif count == 0 or data.get("no_answer") is True:
@@ -226,6 +230,8 @@ def _output(data):
     # Text-only clients receive the same domain decisions and delivery status.
     if meta["tool"] in ("ithz_archive_finalize_task", "ithz_archive_auto_checkpoint") and not data.get("error_code"):
         receipt = keep_receipts(data)
+        if isinstance(data.get("result"), dict):
+            receipt["result"] = keep_receipts(data["result"])
         receipt["_ithz"] = {k: meta[k] for k in ("status", "complete", "truncated", "generation", "request_id")}
         body = encoded(receipt).decode("utf-8")
     elif isinstance(data.get("text"), str) and any(k.endswith("pack_hash") for k in data):

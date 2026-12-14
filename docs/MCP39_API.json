@@ -1,6 +1,6 @@
 {
   "version": "0.1.0a22",
-  "build": "public-mcp39-reliability.20261214.1",
+  "build": "public-mcp39-reliability.20261214.2",
   "profiles": {
     "native-archive-read-only": [
       "ithz_archive_cross_zone_context_pack",
