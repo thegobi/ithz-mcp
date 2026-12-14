@@ -41,3 +41,11 @@ class ReleaseContracts(unittest.TestCase):
                 self.assertEqual([r["session"] for r in pool.map(add, (1, 2))], [session, session])
             self.assertEqual(call("ithz_stream_end", p, {"session": session})["session"], session)
             self.assertFalse((p / "project.ithz").exists())
+
+
+class DiagnosticReferenceTests(__import__("unittest").TestCase):
+    def test_only_canonical_references_appear_in_diagnostics(self):
+        from ithz_mcp.native_archive_store import _validate_append_only_events
+        for label in ("not-a-safe-label", "evt_999999", "evt_000001\\r\\nother"):
+            errors = _validate_append_only_events([dict(event_id=label, text="api_key = should_not_store_in_memory")])
+            self.assertEqual(errors, ["secret_like_event_text:position_1"])

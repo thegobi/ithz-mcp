@@ -2278,7 +2278,10 @@ def _validate_append_only_events(events: list[dict[str, Any]]) -> list[str]:
         seen[event_id] = str(semantic_hash)
         text = event.get("text")
         if isinstance(text, str) and redaction_block_reason(text):
-            errors.append(f"secret_like_event_text:position_{position}")
+            # Emit the canonical id only if it matches this row. Never reflect a supplied label.
+            canonical = f"evt_{position:06d}"
+            ref = canonical if event_id == canonical else f"position_{position}"
+            errors.append(f"secret_like_event_text:{ref}")
         try:
             _typed_memory_envelope(event, by_id)
         except ValueError as exc:

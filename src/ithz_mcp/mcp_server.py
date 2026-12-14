@@ -155,7 +155,7 @@ def memory_instructions(storage_profile: str = "legacy", server_mode: str = "rea
         )
     return (
         MEMORY_FIRST_INSTRUCTIONS
-        + " Read-only: do not write here or bypass a denied operation. A separate write-enabled profile "
+        + " Read-only: do not write here or bypass a denied operation. Respect user opt-out before any handoff. A separate write-enabled profile "
         "requires explicit authority for ithz_archive_auto_checkpoint. A STOP instruction takes precedence."
     )
 
