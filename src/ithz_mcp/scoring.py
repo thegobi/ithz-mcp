@@ -175,6 +175,8 @@ QUERY_COMPOUND_SKIPWORDS = {
 
 
 def normalize_text(value: str) -> str:
+    if value.isascii():
+        return value.lower()
     decomposed = unicodedata.normalize("NFKD", value)
     asciiish = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
     return asciiish.lower()
@@ -182,8 +184,12 @@ def normalize_text(value: str) -> str:
 
 @lru_cache(maxsize=1024)
 def query_terms(query: str) -> list[str]:
-    raw = [normalize_text(t) for t in re.findall(r"[A-Za-z0-9_./:-]+", query)]
-    filtered = [t for t in raw if len(t) > 1 and t not in QUERY_STOPWORDS]
+    if len(query) > 65536:
+        raise ValueError("query_too_large")
+    raw = re.findall(r"[\w./:-]+|[∫∑√∞≠≤≥∇⊗⊕∂∆⇒∈∀∃≈±×÷]", normalize_text(query))
+    if len(set(raw)) > 256:
+        raise ValueError("too_many_search_terms")
+    filtered = [t for t in raw if (len(t) > 1 or not t.isascii()) and t not in QUERY_STOPWORDS]
     if len(filtered) < 2:
         compound_source = [t for t in raw if len(t) > 1 and t not in QUERY_COMPOUND_SKIPWORDS]
         compounds: list[str] = []

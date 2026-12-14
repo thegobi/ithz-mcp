@@ -12,6 +12,7 @@ from .canonical_json import dumps
 from .context_index import load_index_readonly, search_index
 from .context_pack import build_context_pack
 from .events import context_log
+from . import evidence
 from .focus_context import DEFAULT_MAX_BYTES as FOCUS_MAX_BYTES, DEFAULT_TARGET_BYTES as FOCUS_TARGET_BYTES, focus_context_pack_from_source
 from .instruction_memory import durable_instruction_status, ingest_user_instruction, record_durable_instruction
 from .memory_integrity import memory_integrity_status
@@ -46,6 +47,7 @@ LEGACY_TOOLS = {
     "ithz_archive_zone_status",
     "ithz_archive_memory_index_status",
     "ithz_archive_search_context",
+    "ithz_archive_get_evidence",
     "ithz_archive_get_context_pack",
     "ithz_archive_cross_zone_context_pack",
     "ithz_durable_instruction_status",
@@ -71,6 +73,7 @@ ARCHIVE_ONLY_TOOLS = {
     "ithz_archive_zone_status",
     "ithz_archive_memory_index_status",
     "ithz_archive_search_context",
+    "ithz_archive_get_evidence",
     "ithz_archive_get_context_pack",
     "ithz_archive_cross_zone_context_pack",
     "ithz_durable_instruction_status",
@@ -88,6 +91,7 @@ ARCHIVE_ONLY_TOOLS = {
 }
 
 WRITE_TOOLS = {
+    "ithz_archive_correct_event",
     "ithz_archive_append_event",
     "ithz_archive_append_memory_record",
     "ithz_archive_auto_checkpoint",
@@ -520,6 +524,29 @@ def mcp_tool_schemas(storage_profile: str = "legacy", server_mode: str = "read-o
             if schema["name"] in ("ithz_search_context", "ithz_get_context_pack", "ithz_focus_context_pack"):
                 for key in ("memory_zone", "memory_zone_path"):
                     schema["inputSchema"]["properties"].pop(key, None)
+    sha = {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+    event_id = {"type": "string", "pattern": "^evt_[0-9]{6,12}$"}
+    schemas.extend([
+        _tool_schema("ithz_archive_get_evidence",
+            "Read an original logical record by exact ID. Pin the returned generation when continuing byte pages.",
+            {**archive_props, "identifier": {"type": "string", "minLength": 1, "maxLength": 160},
+             "offset": {"type": "integer", "minimum": 0}, "expected_archive_sha256": sha}, ["identifier"]),
+        _tool_schema("ithz_archive_correct_event",
+            "Append an attributed correction. Preserves prior bytes and grants no authority.",
+            {**archive_props, "event_id": event_id, "text": {"type": "string", "minLength": 1},
+             "expected_archive_sha256": sha, "operation_id": {"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"}},
+            ["event_id", "text", "expected_archive_sha256", "operation_id"])])
+    timed = {"ithz_archive_get_evidence", "ithz_archive_search_context", "ithz_archive_get_context_pack"}
+    if storage_profile == "native-archive":
+        timed.update(("ithz_search_context", "ithz_focus_context_pack", "ithz_get_context_pack"))
+    for entry in schemas:
+        fields = entry["inputSchema"]["properties"]
+        if entry["name"] in timed:
+            fields.update(as_of_event=event_id, as_of_utc={"type": "string", "maxLength": 32,
+                "description": "Receipt timestamp in RFC 3339 with explicit offset. Historical authority is not inferred."})
+        if entry["name"] == "ithz_archive_get_context_pack":
+            fields.update(target_bytes={"type": "integer", "minimum": 1000,
+                                        "description": "Compatibility hint. max_bytes has precedence."})
     allowed = active_tools(storage_profile, server_mode)
     return [contracts.describe(schema, schema["name"] not in WRITE_TOOLS | stream_archive.NAMES)
             for schema in schemas if schema["name"] in allowed]
@@ -577,6 +604,14 @@ def _dispatch(method: str, params: dict[str, Any], default_project: Path, storag
     project = _project(default_project, params)
     if method in WORKFLOW_READ_TOOLS | WORKFLOW_WRITE_TOOLS:
         return development_workflow.dispatch(method.removeprefix("ithz_workflow_"), project, params)
+    history_args = {k: params[k] for k in ("as_of_event", "as_of_utc") if k in params}
+    if method == "ithz_archive_get_evidence":
+        return evidence.get_evidence(project, params["identifier"], memory_zone="current",
+                    offset=params.get("offset", 0), expected_archive_sha256=params.get("expected_archive_sha256"),
+                    **history_args)
+    if method == "ithz_archive_correct_event":
+        return evidence.correct_event(project, params["event_id"], params["text"], params["expected_archive_sha256"],
+                                      params["operation_id"], memory_zone="current")
     if method == "ithz_context_status":
         return _status(project, storage_profile, server_mode)
     if method == "ithz_search_context":
@@ -585,7 +620,7 @@ def _dispatch(method: str, params: dict[str, Any], default_project: Path, storag
             raise RpcError(-32602, "invalid_params", {"missing": "query"})
         limit = int(params.get("limit", 10))
         if storage_profile == "native-archive":
-            result = native_archive_search(project, query, limit, None, str(params.get("memory_zone", "nearest")), params.get("memory_zone_path"))
+            result = native_archive_search(project, query, limit, None, str(params.get("memory_zone", "nearest")), params.get("memory_zone_path"), **history_args)
             observability.current()["_search"] = {k: v for k, v in result.items() if k != "rows"}
             return result["rows"]
         matches = search_index(load_index_readonly(project), query, limit + 1)
@@ -597,7 +632,7 @@ def _dispatch(method: str, params: dict[str, Any], default_project: Path, storag
             raise RpcError(-32602, "invalid_params", {"missing": "query"})
         max_bytes = min(int(params.get("max_bytes", MAX_CONTEXT_PACK_BYTES)), MAX_CONTEXT_PACK_BYTES)
         if storage_profile == "native-archive":
-            pack = native_archive_context_pack(project, query, max_bytes, None, str(params.get("memory_zone", "nearest")), params.get("memory_zone_path"))
+            pack = native_archive_context_pack(project, query, max_bytes, None, str(params.get("memory_zone", "nearest")), params.get("memory_zone_path"), **history_args)
             pack["semantic_context_pack_hash"] = pack["context_pack_hash"]
             return pack
         return build_context_pack(project, query, max_bytes, read_only=True)
@@ -610,7 +645,7 @@ def _dispatch(method: str, params: dict[str, Any], default_project: Path, storag
         if max_bytes < target_bytes:
             raise RpcError(-32602, "invalid_params", {"reason": "target_exceeds_maximum"})
         if storage_profile == "native-archive":
-            source_pack = native_archive_context_pack(project, query, max_bytes, None, str(params.get("memory_zone", "nearest")), params.get("memory_zone_path"))
+            source_pack = native_archive_context_pack(project, query, max_bytes, None, str(params.get("memory_zone", "nearest")), params.get("memory_zone_path"), **history_args)
         else:
             source_pack = build_context_pack(project, query, max_bytes, read_only=True)
         return focus_context_pack_from_source(source_pack, query, target_bytes, max_bytes)
@@ -634,13 +669,13 @@ def _dispatch(method: str, params: dict[str, Any], default_project: Path, storag
         if not isinstance(query, str):
             raise RpcError(-32602, "invalid_params", {"missing": "query"})
         limit = int(params.get("limit", 10))
-        return native_archive_search(project, query, limit, None, str(params.get("memory_zone", "nearest")), params.get("memory_zone_path"))
+        return native_archive_search(project, query, limit, None, str(params.get("memory_zone", "nearest")), params.get("memory_zone_path"), **history_args)
     if method == "ithz_archive_get_context_pack":
         query = params.get("query")
         if not isinstance(query, str):
             raise RpcError(-32602, "invalid_params", {"missing": "query"})
-        max_bytes = min(int(params.get("max_bytes", MAX_CONTEXT_PACK_BYTES)), MAX_CONTEXT_PACK_BYTES)
-        return native_archive_context_pack(project, query, max_bytes, None, str(params.get("memory_zone", "nearest")), params.get("memory_zone_path"))
+        max_bytes = min(int(params.get("max_bytes", params.get("target_bytes", MAX_CONTEXT_PACK_BYTES))), MAX_CONTEXT_PACK_BYTES)
+        return native_archive_context_pack(project, query, max_bytes, None, str(params.get("memory_zone", "nearest")), params.get("memory_zone_path"), **history_args)
     if method == "ithz_archive_cross_zone_context_pack":
         query = params.get("query")
         if not isinstance(query, str):

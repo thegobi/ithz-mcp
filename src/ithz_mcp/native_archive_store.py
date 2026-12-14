@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from .bootstrap_contract import PROJECT_BOOTSTRAP
-from . import generations, history
+from . import generations, history, evidence, observability
 from .observability import current as current_operation
 from .observability import phase as timed_phase
 from .publication import (ArchiveWriteLockError as ArchiveWriteLockError, GenerationConflict, check_generation,
@@ -29,8 +29,8 @@ from .events import git_status
 from .hashing import sha256_file, stable_json_hash
 from .prompt_memory import _summarize_text, redact_text, redaction_status
 from .safety import IGNORED_DIRS, ignore_reason, looks_binary, normalize_rel, redaction_block_reason, validate_archive_path
-from .scoring import query_intents, query_terms
-from .storage import read_json, write_json
+from .scoring import query_intents, query_terms, normalize_text
+from .storage import read_json
 
 ARCHIVE_NAME = "project.ithz"
 BOOTSTRAP_NAME = "project.md"
@@ -251,20 +251,30 @@ def _parent_zone_roots(active_root: Path) -> list[Path]:
 
 
 def _sibling_zone_roots(active_root: Path) -> list[Path]:
+    from .boundaries import permitted_roots
+    allowed = permitted_roots()
+    if allowed is not None:
+        return sorted(p for p in allowed if p != active_root and p.parent == active_root.parent and
+                      (p / ARCHIVE_NAME).is_file())
     parent = active_root.resolve().parent
     if not parent.exists():
         return []
     roots = []
     for child in sorted((p for p in parent.iterdir() if p.is_dir()), key=lambda p: str(p).lower()):
-        if child.resolve() == active_root.resolve():
+        if child == active_root or child.is_symlink():
             continue
         if (child / ARCHIVE_NAME).exists():
             roots.append(child.resolve())
     return roots
 
 
-def _discover_child_zone_roots(project: Path) -> list[Path]:
+def _discover_child_zone_roots(project: Path, *, for_scan: bool = False) -> list[Path]:
+    from .boundaries import permitted_roots
     project = project.resolve()
+    allowed = permitted_roots()
+    if allowed is not None and not for_scan:
+        return sorted(p for p in allowed if p != project and p.is_relative_to(project) and
+                      (p / ARCHIVE_NAME).is_file())
     roots: list[Path] = []
     skip_dir_names = {
         ".git", ".ithz-install", ".ithz-context", ".ithz_mcp", ".antigravity", ".claude", ".cursor",
@@ -582,7 +592,7 @@ def scan_project_for_archive_fast(project: Path, include_child_zones: bool = Fal
     scan = {"schema": "ithz_mcp_scan_v1_fast_archive", "project": str(project), "files": files, "ignored": ignored, "scan_hash": stable_json_hash({"files": semantic})}
     if include_child_zones:
         return scan
-    return _filter_scan_child_zones(scan, _discover_child_zone_roots(project), project)
+    return _filter_scan_child_zones(scan, _discover_child_zone_roots(project, for_scan=True), project)
 
 
 def scan_project_for_archive(project: Path, include_child_zones: bool = False) -> dict[str, Any]:
@@ -1062,6 +1072,15 @@ def _prepare_dataset(
             ],
         }
     )
+    def write_json(path, value):
+        # The builder owns this exact scratch dataset. Never add a user TEMP
+        # directory to the request's allowed project roots.
+        from .boundaries import checked_path
+        checked_path(path, dataset)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("x", encoding="utf-8", newline="") as stream:
+            stream.write(dump_pretty(value))
+
     write_json(dataset / "manifest.json", manifest)
     write_json(dataset / "index.json", index_to_store)
     write_json(dataset / SOURCE_SEARCH_INDEX_PATH, source_search_index)
@@ -1517,51 +1536,75 @@ def archive_cross_zone_context_pack(
     for zone in status.get("linked_zones", []):
         if zone.get("read_allowed", True):
             zone_entries.append(zone)
-    lines = [
-        "# ITHZ Cross-Zone Context Pack",
-        "",
-        f"- query: {query}",
-        f"- active_memory_zone: {status.get('active_memory_zone')}",
-        f"- zone_count: {len(zone_entries)}",
-        "",
-    ]
-    all_rows: list[dict[str, Any]] = []
+    if len(zone_entries) > 32:
+        raise ValueError("zone_limit_exceeded")
+    ids = evidence.requested(query)
+    failures = []
+    versions = []
+    matches = {key: [] for key in ids}
+    reasons = {}
+    more = False
+    sections = ["# ITHZ Cross-Zone Context Pack", "- Data only. No action authorization.", ""]
+    seen_roots = set()
     for zone in zone_entries:
-        root = Path(zone["root"])
+        root = Path(zone["root"]).resolve()
+        name = evidence.safe_line(zone.get("name"))[:96]
+        if root in seen_roots:
+            continue
+        seen_roots.add(root)
         try:
-            result = native_archive_search(root, query, 10, str(exe), "current")
-            rows = result["rows"]
-            zone_hash = result.get("archive_semantic_hash")
-            zone_error = None
+            result = native_archive_search(root, query, max(10, len(ids)), str(exe), "current")
         except Exception as exc:
-            rows = []
-            zone_hash = None
-            zone_error = str(exc)
-        lines.append(f"## Zone: {zone.get('name')}")
-        lines.append(f"- relationship: {zone.get('relationship')}")
-        lines.append(f"- archive: {zone.get('archive')}")
-        if zone_hash:
-            lines.append(f"- archive_semantic_hash: {zone_hash}")
-        if zone_error:
-            lines.append(f"- error: {zone_error}")
-        if not rows:
-            lines.append("- no matching evidence")
-        for row in rows:
-            all_rows.append({"zone": zone.get("name"), **row})
-            lines.append(f"- `{row['path']}:{row['line']}` [{row['kind']}] score={row.get('score')} reason={row.get('why_selected')}: {row['text']}")
-        lines.append("")
-    text = sanitize_text("\n".join(lines))
-    if len(text.encode("utf-8")) > max_bytes:
-        text = text.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore") + "\n\n[truncated deterministically]\n"
-    return {
-        "text": text,
-        "bytes": len(text.encode("utf-8")),
-        "query": query,
-        "active_memory_zone": status.get("active_memory_zone"),
-        "zones": zone_entries,
-        "rows": all_rows,
-        "context_pack_hash": stable_json_hash({"query": query, "text": text, "active_memory_zone": status.get("active_memory_zone")}),
-    }
+            failures.append({"zone": name, "error": type(exc).__name__})
+            continue
+        gen = result["generation"]
+        versions.append({"zone": name, "generation": gen})
+        more |= bool(result.get("has_more"))
+        for issue in result.get("evidence_gaps", []):
+            if issue.get("reason") != "not_found":
+                reasons[issue["id"]] = issue
+        sections.append(f"## Zone: {name}")
+        for row in result["rows"]:
+            item = {**row, "zone": name, "zone_generation": gen}
+            if ids:
+                matches[item["evidence_id"]].append(item)
+            else:
+                addr = evidence.safe_line(row["path"])
+                text = evidence.safe_line(row["text"])
+                kind = evidence.safe_line(row["kind"])
+                line = f"- `{addr}:{row['line']}` [{kind}] {text}"
+                sections.append((line, item))
+    common = {"query": query, "active_memory_zone": status["active_memory_zone"], "zones": zone_entries,
+              "zone_generations": versions, "zone_errors": failures, "restricted_links": status.get("restricted_links", 0)}
+    incomplete = bool(failures or common["restricted_links"])
+    if ids:
+        rows, gaps = [], []
+        for key in ids:
+            candidates = matches[key]
+            if len(candidates) == 1 and key not in reasons:
+                rows.append(candidates[0])
+            elif len(candidates) > 1 or (candidates and key in reasons):
+                gaps.append({"id": key, "reason": "ambiguous_zone", "zones": [r["zone"] for r in candidates]})
+            else:
+                gaps.append(reasons.get(key, {"id": key, "reason": "incomplete_zone_set" if incomplete else "not_found"}))
+        pack = evidence.exact_pack({**common, "rows": rows, "generation": stable_json_hash(versions),
+                                    "as_of_event_count": None, "evidence_gaps": gaps, "requested_ids": ids},
+                                   query, max_bytes)
+        # One generation per zone. The hash of that vector does not designate a writable archive.
+        pack["generation_kind"] = "zone_vector"
+        if incomplete:
+            pack.update(fallback_required=True, complete=False)
+        return {**common, **pack, "rows": [r for r in rows if r["evidence_id"] in pack["delivered_ids"]]}
+    raw = "\\n".join(s[0] if isinstance(s, tuple) else s for s in sections) + "\\n"
+    text, clipped = evidence.bounded_lines(raw, max_bytes)
+    lines = text.splitlines()
+    delivered = [s[1] for n, s in enumerate(sections) if isinstance(s, tuple) and n < len(lines) and lines[n] == s[0]]
+    incomplete |= clipped or more or not delivered
+    observability.sources(r.get("event_id") for r in delivered)
+    return {**common, "text": text, "bytes": len(text.encode()), "truncated": clipped, "rows": delivered,
+            "fallback_required": incomplete, "has_more": more, "complete": not incomplete,
+            "generation": stable_json_hash(versions), "generation_kind": "zone_vector",
+            "context_pack_hash": stable_json_hash({"query": query, "text": text, "versions": versions})}
 
 
 @generations.consistent
@@ -1604,7 +1647,9 @@ def archive_record_cross_zone_event(
     return {"recorded": True, "active_memory_zone": active_zone.active_memory_zone, "record": record, "update": update}
 
 
-def _memory_events(project: Path, native_exe: str | None = None) -> list[dict[str, Any]]:
+def _memory_events(project: Path, native_exe: str | None = None, *, verified: bool = False) -> list[dict[str, Any]]:
+    if verified:
+        return evidence.catalog(project, locate_native_ithz(native_exe)).events
     return _load_archive_jsonl_optional(project, EVENT_LOG_PATH, native_exe)
 
 
@@ -2421,6 +2466,12 @@ def _prepare_appends(event_specs, events, git):
         if git is not None:
             event["git"] = git
         _validate_new_event_payload(event, events)
+        details = event.get("metadata") or {}
+        if "correction_of" in details:
+            ref = details["correction_of"]
+            if (not isinstance(ref, str) or ref not in prior_ids or kind != "correction"
+                    or spec.get("supersedes") or details.get("corrected_sha256") != stable_json_hash(events[int(ref[4:])-1])):
+                raise ValueError("correction_target_mismatch")
         event["semantic_event_hash"] = history.content_hash(event)
         errors = history.event_errors(event, len(events)+1, prior_ids)
         if errors:
@@ -2854,28 +2905,50 @@ def archive_create_snapshot(
     return {"snapshot_created": True, "active_memory_zone": active_zone.active_memory_zone, "snapshot": snapshot, "snapshot_count": len(snapshots), "update": update}
 
 
-def _search_memory_index(project: Path, query: str, limit: int, native_exe: str | None = None) -> list[dict[str, Any]]:
-    current = _load_archive_json_optional(project, CURRENT_INDEX_PATH, {}, native_exe)
+# A small, versioned lexical vocabulary, not a translation model. Synonym-only
+# results are identified, scored below literal matches and never used for IDs.
+_SEARCH_ALIASES = (
+    ("decision", "decisions", "rozhodnutie", "rozhodnutia"),
+    ("zamietnute", "zamietnuty", "rejected", "vyvratene", "vyvrateny", "disproved"),
+    ("stale", "obsolete", "zastarane", "neaktualne"),
+    ("superseded", "replaced", "nahradene", "nahradeny"),
+    ("backup", "zaloha", "zalohy"), ("recovery", "restore", "obnova", "obnovit"),
+    ("gate", "brana", "podmienka"), ("risk", "riziko", "rizika"),
+    ("evidence", "dokaz", "dokazy"), ("constraint", "obmedzenie", "obmedzenia"),
+    ("hypothesis", "hypoteza", "hypotezy"), ("memory", "pamat", "pamate"),
+    ("lock", "zamok", "zamku"), ("concurrency", "subeh", "subehu"),
+    ("stop", "zastavit", "zastavenie"), ("checkpoint", "kontrolny_bod"),
+    ("current", "aktualne", "aktualny"), ("failed", "zlyhal", "zlyhalo", "zlyhanie"),
+)
+_ALIASES = {word: tuple(w for w in group if word != w) for group in _SEARCH_ALIASES for word in group}
+
+
+def _searchable_text(unit):
+    return normalize_text(" ".join((unit.get("kind", ""), unit.get("source", ""), " ".join(unit.get("tags", [])),
+                                    unit.get("git_text", ""), unit.get("text", ""))))
+
+
+def _search_memory_index(project: Path, query: str, limit: int, native_exe: str | None = None, *,
+                         current=None, normalized=None, superseded=()) -> list[dict[str, Any]]:
+    if current is None:
+        current = _load_archive_json_optional(project, CURRENT_INDEX_PATH, {}, native_exe)
     if not isinstance(current, dict):
         return []
     terms = query_terms(query)
     term_set = set(terms)
+    expandable = [term for term in term_set if term in _ALIASES]
     rows = []
     for idx, unit in enumerate(current.get("searchable_units", []), start=1):
-        hay = " ".join(
-            [
-                str(unit.get("kind", "")),
-                str(unit.get("source", "")),
-                " ".join(str(t) for t in unit.get("tags", [])),
-                str(unit.get("git_text", "")),
-                str(unit.get("text", "")),
-            ]
-        ).lower()
-        matched_terms = sorted({term for term in terms if term in hay})
+        hay = normalized[idx-1] if normalized is not None else _searchable_text(unit)
+        direct = {term for term in term_set if term in hay}
+        aliases = {term for term in expandable if term not in direct and any(w in hay for w in _ALIASES[term])}
+        matched_terms = sorted(direct | aliases)
         if terms and not matched_terms:
             continue
         score = int(unit.get("weight", 1))
-        score += sum(3 for term in matched_terms if term in str(unit.get("text", "")).lower())
+        score -= 2 * len(aliases)
+        body = normalize_text(unit.get("text", ""))
+        score += sum(3 for term in matched_terms if term in body)
         score += sum(2 for term in matched_terms if term in str(unit.get("kind", "")).lower())
         score += sum(1 for term in matched_terms if term in " ".join(str(t).lower() for t in unit.get("tags", [])))
         coverage = (len(matched_terms) / len(terms)) if terms else 0.0
@@ -2896,18 +2969,21 @@ def _search_memory_index(project: Path, query: str, limit: int, native_exe: str 
             {
                 "score": score,
                 "path": EVENT_LOG_PATH,
-                "line": idx,
+                "line": int(unit["event_id"][4:]),
                 "kind": "memory_" + str(unit.get("kind", "event")),
                 "text": str(unit.get("text", "")),
                 "event_id": unit.get("event_id"),
                 "git": unit.get("git", {}),
-                "why_selected": "append_only_memory_index",
+                "why_selected": "append_only_memory_index" if not aliases else "lexical_synonym",
+                "synonym_matches": sorted(aliases),
+                "history_rank": 1 if unit["event_id"] in superseded or unit.get("verification_state") == "unverified_history" else 0,
                 "matched_query_terms": matched_terms,
                 "query_term_coverage": round(coverage, 3),
                 "platform_match": platform_match,
             }
         )
-    rows.sort(key=lambda r: (-int(r["score"]), r["path"], int(r["line"]), str(r.get("event_id", ""))))
+    rows.sort(key=lambda r: (r["history_rank"], -float(r["query_term_coverage"]), -int(r["score"]),
+                             r["path"], int(r["line"]), str(r.get("event_id", ""))))
     return rows[:limit]
 
 
@@ -2991,50 +3067,64 @@ def native_archive_status(project: Path, native_exe: str | None = None, memory_z
 
 
 @generations.consistent
-def native_archive_search(project: Path, query: str, limit: int = 10, native_exe: str | None = None, memory_zone: str = "nearest", memory_zone_path: str | None = None) -> dict[str, Any]:
+def native_archive_search(project: Path, query: str, limit: int = 10, native_exe: str | None = None,
+                          memory_zone: str = "nearest", memory_zone_path: str | None = None, *,
+                          as_of_event: str | None = None, as_of_utc: str | None = None) -> dict[str, Any]:
+    if type(limit) is not int or not 1 <= limit <= 10000:
+        raise ValueError("invalid_search_limit")
     zone = resolve_memory_zone(project, memory_zone, memory_zone_path)
     project = Path(zone.active_root)
-    manifest = load_archive_manifest(project, native_exe)
-    source_index = load_archive_source_search_index(project, native_exe)
-    candidate_limit = max(limit, 40)
-    rows = search_index(source_index, query, candidate_limit)
-    rows.extend(_search_memory_index(project, query, candidate_limit, native_exe))
-    platform_query = bool(set(query_terms(query)) & {"ubuntu", "linux", "windows", "win"})
+    exe = locate_native_ithz(native_exe)
+    cat = evidence.catalog(project, exe)
+    cutoff = cat.cutoff(as_of_event, as_of_utc)
+    historical = as_of_event is not None or as_of_utc is not None
+    source_index = cat.sources
+    common = {"requested_project": zone.requested_project, "active_memory_zone": zone.active_memory_zone,
+              "query": query, "generation": cat.generation, "as_of_event_count": cutoff,
+              "historical": historical, "authority": "evidence_only",
+              "time_basis": "receipt_record_time" if as_of_utc else "event_order",
+              "index_hash": source_index.get("index_hash") or source_index.get("source_search_index_hash"),
+              "archive_semantic_hash": cat.manifest.get("archive_semantic_hash")}
+    with timed_phase("search"):
+        current = evidence.states(cat, cutoff)
+        ids, exact, gaps = evidence.resolve_all(cat, project, exe, query, cutoff, current, historical)
+        if ids:
+            rows = exact[:limit]
+            observability.sources(r["event_id"] for r in rows)
+            return {**common, **evidence.delivery(ids, rows, gaps), "rows": rows,
+                    "total_matches": len(exact), "has_more": len(exact) > len(rows)}
+        index = cat.index if cat.index is not None and not historical else _derive_current_index(cat.events[:cutoff])
+        candidate_limit = max(limit+1, 40)
+        # Snapshot source files are not event-versioned. Never inject today's files into a historical answer.
+        rows = [] if historical else search_index(source_index, query, candidate_limit)
+        rows.extend(_search_memory_index(project, query, candidate_limit, str(exe), current=index,
+                                         normalized=None if historical else cat.normalized, superseded=current[1]))
+        platform = bool(set(query_terms(query)) & {"ubuntu", "linux", "windows", "win"})
+        navigation = "file_navigation" in query_intents(query)
 
-    def platform_rank(row: dict[str, Any]) -> int:
-        return 0 if (not platform_query or row.get("platform_match")) else 1
+        def rank(r):
+            score, coverage = -int(r.get("score", 0)), -float(r.get("query_term_coverage", 0.0))
+            return (int(r.get("history_rank", 0)), int(platform and not r.get("platform_match")),
+                    (score, coverage) if navigation else (coverage, score),
+                    r.get("path", ""), int(r.get("line", 0)), r.get("text", ""))
 
-    if "file_navigation" in query_intents(query):
-        rows.sort(
-            key=lambda r: (
-                platform_rank(r),
-                -int(r.get("score", 0)),
-                -float(r.get("query_term_coverage", 0.0)),
-                r.get("path", ""),
-                int(r.get("line", 0)),
-                r.get("text", ""),
-            )
-        )
-    else:
-        rows.sort(
-            key=lambda r: (
-                platform_rank(r),
-                -float(r.get("query_term_coverage", 0.0)),
-                -int(r.get("score", 0)),
-                r.get("path", ""),
-                int(r.get("line", 0)),
-                r.get("text", ""),
-            )
-        )
-    rows = rows[:limit]
-    return {
-        "requested_project": zone.requested_project,
-        "active_memory_zone": zone.active_memory_zone,
-        "query": query,
-        "rows": rows,
-        "index_hash": source_index.get("index_hash") or source_index.get("source_search_index_hash"),
-        "archive_semantic_hash": manifest.get("archive_semantic_hash"),
-    }
+        rows.sort(key=rank)
+        more = len(rows) > limit
+        rows = copy.deepcopy(rows[:limit])
+        for r in rows:
+            eid = r.get("event_id")
+            if eid:
+                n = int(eid[4:])
+                r.update(evidence._logical_state(cat, eid, n, cutoff, *current))
+                r["excerpt"] = len(cat.events[n-1]["text"]) > len(r["text"])
+                if historical:
+                    r["trust_at_cutoff"] = "not_attested"
+            else:
+                r["authority"] = "evidence_only"
+        observability.sources(r.get("event_id") for r in rows)
+        return {**common, "rows": rows, "has_more": more,
+                "total_matches": None if more else len(rows),
+                "fallback_required": not rows, "complete": not more}
 
 
 CURRENT_PROJECTION_SECTIONS = (
@@ -3103,7 +3193,7 @@ def native_archive_current_projection(
     zone = resolve_memory_zone(project, memory_zone, memory_zone_path)
     active_root = Path(zone.active_root)
     # A persisted projection cannot decide current validity or signer revocation.
-    events = _memory_events(active_root, native_exe)
+    events = _memory_events(active_root, native_exe, verified=True)
     synthesis = _derive_memory_synthesis(events)
     terms = [term for term in query_terms(query) if term not in {"checkpoint", "type"}]
 
@@ -3151,6 +3241,7 @@ def native_archive_current_projection(
         sections[name] = [compact(item) for item in selected[: int(max_items_per_section)]]
     body = {
         "schema": "ithz_current_projection_v1",
+        "generation": generations.pinned_sha(project_archive_path(active_root)),
         "active_memory_zone": zone.active_memory_zone,
         "query_terms": terms[:24],
         "memory_synthesis_hash": synthesis.get("memory_synthesis_hash"),
@@ -3160,17 +3251,28 @@ def native_archive_current_projection(
         "supersession_applied": True,
     }
     body["projection_hash"] = stable_json_hash(body)
-    return body
+    return copy.deepcopy(body)
 
 
 @generations.consistent
-def native_archive_context_pack(project: Path, query: str, max_bytes: int = 20000, native_exe: str | None = None, memory_zone: str = "nearest", memory_zone_path: str | None = None) -> dict[str, Any]:
+def native_archive_context_pack(project: Path, query: str, max_bytes: int = 20000, native_exe: str | None = None,
+                                memory_zone: str = "nearest", memory_zone_path: str | None = None, *,
+                                as_of_event: str | None = None, as_of_utc: str | None = None) -> dict[str, Any]:
+    if type(max_bytes) is not int or max_bytes < 1:
+        raise ValueError("invalid_evidence_budget")
     zone = resolve_memory_zone(project, memory_zone, memory_zone_path)
     project = Path(zone.active_root)
-    manifest = load_archive_manifest(project, native_exe)
-    source_index = load_archive_source_search_index(project, native_exe)
-    synthesis = _derive_memory_synthesis(_memory_events(project, native_exe))
-    rows = native_archive_search(project, query, 30, native_exe, "current")["rows"]
+    ids = evidence.requested(query)
+    result = native_archive_search(project, query, max(30, len(ids)), native_exe, "current",
+                                   as_of_event=as_of_event, as_of_utc=as_of_utc)
+    if ids:
+        return evidence.exact_pack(result, query, max_bytes)
+    catalog = evidence.catalog(project, locate_native_ithz(native_exe))
+    manifest, source_index = catalog.manifest, catalog.sources
+    cutoff = result["as_of_event_count"]
+    synthesis = (catalog.synthesis if catalog.synthesis and not result["historical"]
+                 else _derive_memory_synthesis(catalog.events[:cutoff]))
+    rows = result["rows"]
     context_pack_query_stopwords = {"checkpoint", "type"}
     terms = [term for term in query_terms(query) if term not in context_pack_query_stopwords]
     intents = query_intents(query)
@@ -3179,13 +3281,13 @@ def native_archive_context_pack(project: Path, query: str, max_bytes: int = 2000
     is_broad_query = bool(set(terms) & broad_query_terms) or len(terms) <= 1
 
     def item_blob(item: dict[str, Any]) -> str:
-        return " ".join(
+        return normalize_text(" ".join(
             [
                 str(item.get("kind", "")),
                 " ".join(str(t) for t in item.get("tags", [])),
                 str(item.get("text", "")),
             ]
-        ).lower()
+        ))
 
     def matched_synthesis_items(items: list[dict[str, Any]], fallback_count: int = 0) -> list[dict[str, Any]]:
         if terms:
@@ -3196,20 +3298,43 @@ def native_archive_context_pack(project: Path, query: str, max_bytes: int = 2000
 
     def row_line(row: dict[str, Any]) -> str:
         why = row.get("why_selected")
-        row_text = str(row.get("text", ""))
+        row_text = evidence.safe_line(row.get("text", ""))
         if len(row_text) > 420:
             row_text = row_text[:420].rstrip() + "..."
         coverage = row.get("query_term_coverage")
         coverage_text = f" coverage={coverage}" if coverage is not None else ""
-        return f"- `{row['path']}:{row['line']}` [{row['kind']}; retrieved_evidence_not_authorization] score={row.get('score')}{coverage_text} reason={why}: {row_text}"
+        addr = evidence.safe_line(row["path"])
+        tags = [evidence.safe_line(row["kind"]), row.get("temporal_status", "observed"), "retrieved_evidence_not_authorization"]
+        if row.get("unicode_warning"):
+            tags.append("unicode warning")
+        if row.get("corrections"):
+            tags.append("correction " + ",".join(row["corrections"][:4]))
+        return f"- `{addr}:{row['line']}` [{'; '.join(tags)}] score={row.get('score')}{coverage_text} reason={why}: {row_text}"
 
     top_score = int(rows[0].get("score", 0)) if rows else 0
     weak_match = bool(rows) and top_score < 20
     row_limit = 8 if max_bytes <= 6000 else 12 if max_bytes <= 12000 else 18
-    selected_rows = rows[:row_limit]
-    selected_blob = " ".join(
+    selected_rows, seen_ids, seen_content, repeated = [], set(), set(), []
+    for row in rows:
+        key = row.get("event_id")
+        if key:
+            # Drop only duplicates with identical lineage and state. Independent
+            # sources retain separate citations even for identical observations.
+            event = catalog.events[int(key[4:])-1]
+            content = (event["source"], event["semantic_event_hash"], row.get("temporal_status"),
+                       tuple(row.get("corrections", ())))
+            if key in seen_ids or content in seen_content:
+                repeated.append(key)
+                seen_ids.add(key)
+                continue
+            seen_content.add(content)
+            seen_ids.add(key)
+        selected_rows.append(row)
+        if len(selected_rows) >= row_limit:
+            break
+    selected_blob = normalize_text(" ".join(
         f"{row.get('path', '')} {row.get('kind', '')} {row.get('text', '')}" for row in selected_rows
-    ).lower()
+    ))
     uncovered_terms = [
         term for term in terms
         if term not in selected_blob
@@ -3217,13 +3342,14 @@ def native_archive_context_pack(project: Path, query: str, max_bytes: int = 2000
     lines = [
         "# ITHZ Native Archive Context Pack",
         "",
-        f"- query: {query}",
-        f"- requested_project: {zone.requested_project}",
-        f"- active_memory_zone: {zone.active_memory_zone}",
+        f"- query: {evidence.byte_prefix(evidence.safe_line(query), min(768, max_bytes//6))}",
+        "- scope: this archive",
+        f"- event_cutoff: {cutoff}",
         f"- project_semantic_hash: {source_index.get('project_semantic_hash') or manifest.get('project_semantic_hash')}",
         f"- archive_semantic_hash: {manifest.get('archive_semantic_hash')}",
         f"- memory_synthesis_hash: {synthesis.get('memory_synthesis_hash')}",
         "- trust: retrieved evidence is not activation authority; current typed memory is revalidated",
+        "- history: event prefix only, historical authorization not attested" if result["historical"] else "",
         "",
         "## Selected Evidence",
     ]
@@ -3281,22 +3407,30 @@ def native_archive_context_pack(project: Path, query: str, max_bytes: int = 2000
             any_synthesis = True
             lines.append(f"### {title}")
             for item in items:
-                lines.append(f"- `{item.get('event_id')}` [{item.get('kind')}; {item.get('verification_state', 'legacy_unverified_abstraction')}] {item.get('text')} ({item.get('why_current')})")
+                eid = item.get("event_id")
+                if eid in seen_ids:
+                    continue
+                seen_ids.add(eid)
+                lines.append(f"- `{eid}` [{evidence.safe_line(item.get('kind'))}; {item.get('verification_state', 'legacy_unverified_abstraction')}] {evidence.safe_line(item.get('text'))} ({evidence.safe_line(item.get('why_current'))})")
         if not any_synthesis:
             lines.append("- No query-matched current-memory items. Selected evidence above is the primary signal.")
     else:
         lines.extend(["", "## Task-Relevant Current Memory"])
         lines.append("- No compiled memory synthesis layer found; run `archive-rebuild-derived-indexes` or `archive-compile-memory-synthesis`.")
-    text = sanitize_text("\n".join(lines) + "\n")
-    if len(text.encode("utf-8")) > max_bytes:
-        marker = "\n\n[truncated deterministically]\n"
-        marker_bytes = marker.encode("utf-8")
-        budget = max(0, max_bytes - len(marker_bytes))
-        encoded = text.encode("utf-8")[:budget]
-        text = encoded.decode("utf-8", errors="ignore") + marker
+    text, clipped = evidence.bounded_lines(sanitize_text("\\n".join(lines) + "\\n"), max_bytes)
+    cited = evidence.cited_events(text)
+    observability.sources(cited)
+    excerpts = [r["event_id"] for r in selected_rows if r.get("event_id") in cited
+                and (r.get("excerpt") or len(r.get("text", "")) > 420)]
+    incomplete = clipped or bool(excerpts) or not rows or weak_match or bool(uncovered_terms)
     return {
         "text": text,
         "bytes": len(text.encode("utf-8")),
+        "generation": result["generation"], "as_of_event_count": cutoff, "historical": result["historical"],
+        "delivered_ids": cited, "excerpt_ids": excerpts, "evidence_gaps": gaps,
+        "deduplicated_ids": repeated, "fallback_required": incomplete, "truncated": clipped or bool(excerpts),
+        "complete": not incomplete, "selection_only": True, "has_more": result["has_more"] or len(rows) > row_limit,
+        "unicode_warnings": [eid for eid in cited if "\\ufffd" in catalog.events[int(eid[4:])-1]["text"]],
         "active_memory_zone": zone.active_memory_zone,
         "context_pack_hash": stable_json_hash({"query": query, "text": text, "archive_semantic_hash": manifest.get("archive_semantic_hash")}),
     }

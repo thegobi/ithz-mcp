@@ -438,7 +438,8 @@ def workflow_profile_status(project: Path, native_exe: str | None = None) -> dic
 def workflow_context_pack(project: Path, profile_id: str, query: str, max_bytes: int = 20000, native_exe: str | None = None) -> dict[str, Any]:
     project = project.resolve()
     profile_id = safe_workflow_id(profile_id)
-    enriched = f"{query} workflow_profile {profile_id}"
+    from . import evidence, observability
+    enriched = query if evidence.requested(query) else f"{query} workflow_profile {profile_id}"
     pack = native_archive_context_pack(project, enriched, max_bytes, native_exe, "current")
     profile = _load_json_optional(project, workflow_profile_path(profile_id), {}, native_exe)
     if not isinstance(profile, dict) or profile.get("schema") != WORKFLOW_SCHEMA:
@@ -446,6 +447,7 @@ def workflow_context_pack(project: Path, profile_id: str, query: str, max_bytes:
             **pack,
             "profile_id": profile_id,
             "workflow_profile_found": False,
+            "complete": False,
             "fallback_required": True,
             "recommended_working_set": [],
         }
@@ -454,13 +456,13 @@ def workflow_context_pack(project: Path, profile_id: str, query: str, max_bytes:
         "# ITHZ Workflow Profile",
         "",
         f"- profile: {profile_id}",
-        f"- owner: {profile.get('owner', '')}",
+        f"- owner: {evidence.safe_line(profile.get('owner', ''))}",
         f"- revision: {profile.get('revision', 0)}",
         f"- profile_hash: {profile.get('profile_hash', '')}",
         "",
         "## Recommended Working Set",
     ]
-    source_docs = [str(item) for item in profile.get("source_docs", []) if isinstance(item, str)]
+    source_docs = [evidence.safe_line(item) for item in profile.get("source_docs", []) if isinstance(item, str)]
     lines.extend(f"- `{source}`" for source in source_docs)
     rules = profile.get("rules") if isinstance(profile.get("rules"), dict) else {}
     if rules:
@@ -469,14 +471,17 @@ def workflow_context_pack(project: Path, profile_id: str, query: str, max_bytes:
             lines.append(f"### {str(bucket).replace('_', ' ').title()}")
             for row in rows[:4] if isinstance(rows, list) else []:
                 if isinstance(row, dict):
-                    lines.append(f"- `{row.get('source', '')}:{row.get('line', '')}` {row.get('text', '')}")
+                    lines.append(f"- `{evidence.safe_line(row.get('source', ''))}:{row.get('line', '')}` {evidence.safe_line(row.get('text', ''))}")
     profile_text = sanitize_text("\n".join(lines) + "\n\n")
     archive_text = str(pack.get("text", ""))
-    combined = profile_text + archive_text
-    if len(combined.encode("utf-8")) > max_bytes:
-        marker = "\n\n[truncated deterministically]\n"
-        budget = max(0, max_bytes - len(marker.encode("utf-8")))
-        combined = combined.encode("utf-8")[:budget].decode("utf-8", errors="ignore") + marker
+    if pack.get("exact_evidence"):
+        extra, clipped = evidence.bounded_lines(profile_text, max_bytes - pack["bytes"]) if pack["bytes"] < max_bytes else ("", True)
+        combined = archive_text + extra
+        cited = pack["delivered_ids"]
+    else:
+        combined, clipped = evidence.bounded_lines(profile_text + archive_text, max_bytes)
+        cited = evidence.cited_events(combined[len(profile_text):])
+    observability.sources(cited)
     return {
         **pack,
         "text": combined,
@@ -492,6 +497,7 @@ def workflow_context_pack(project: Path, profile_id: str, query: str, max_bytes:
         "profile_id": profile_id,
         "workflow_profile_found": True,
         "workflow_profile_hash": profile.get("profile_hash", ""),
-        "fallback_required": False,
-        "recommended_working_set": source_docs,
+        "delivered_ids": cited, "fallback_required": clipped or pack.get("fallback_required", False),
+        "truncated": clipped or pack.get("truncated", False), "complete": not clipped and pack.get("complete", False),
+        "recommended_working_set": [s for s in source_docs if s in combined],
     }

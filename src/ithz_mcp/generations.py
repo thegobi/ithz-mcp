@@ -55,6 +55,8 @@ def _put(key, value):
 
 
 def clear_cache():
+    from . import evidence
+    evidence.clear_cache()
     with _mutex:
         _cache.clear()
 
@@ -296,6 +298,11 @@ def view(path: Path, exe: Path) -> View:
     elif pool[path].exe != exe:
         raise GenerationConflict("archive codec changed during read")
     return pool[path]
+
+
+def pinned_sha(path: Path):
+    pinned = (_views.get() or {}).get(path)
+    return pinned.sha if pinned is not None else None
 
 
 def discard(path: Path):

@@ -23,6 +23,10 @@ def _paths(key):
             yield path.resolve()
 
 
+def permitted_roots():
+    return _roots.get()
+
+
 def visible(path):
     roots = _roots.get()
     return roots is None or Path(path).resolve() in roots

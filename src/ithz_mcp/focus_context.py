@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from . import generations
+from . import generations, evidence, observability
+from .scoring import normalize_text
 
 import math
 import re
@@ -15,7 +16,7 @@ FOCUS_PACK_SCHEMA = "ithz_mcp_focus_context_pack_v1"
 DEFAULT_TARGET_BYTES = 3500
 DEFAULT_MAX_BYTES = 12000
 
-_WORD_RE = re.compile(r"[a-z0-9_.\-/]+")
+_WORD_RE = re.compile(r"[\w.\-/]+|[∫∑√∞≠≤≥∇⊗⊕∂∆⇒∈∀∃≈±×÷]")
 _PATH_RE = re.compile(r"`([^`]+?)(?::\d+)?`")
 _STOPWORDS = {
     "a",
@@ -48,7 +49,7 @@ _GUARDRAIL_SECTIONS = ("risk", "must not", "forbidden", "gate", "evidence gap", 
 
 
 def _terms(text: str) -> list[str]:
-    return sorted({term for term in _WORD_RE.findall(text.lower()) if len(term) > 1 and term not in _STOPWORDS})
+    return sorted({term for term in _WORD_RE.findall(normalize_text(text)) if (len(term) > 1 or not term.isascii()) and term not in _STOPWORDS})
 
 
 def _byte_len(text: str) -> int:
@@ -78,10 +79,11 @@ def _pack_rows(text: str, query: str) -> list[dict[str, Any]]:
             continue
         if section.lower() in {"selected files", "next suggested files"}:
             continue
-        lower = f"{section} {line}".lower()
+        lower = normalize_text(f"{section} {line}")
         if line.startswith(
             (
-                "- query:",
+                "- query:", "- scope:", "- event_cutoff:", "- history:", "- trust:",
+                "- active_memory_zone:", "- requested_project:",
                 "- project_root:",
                 "- project_semantic_hash:",
                 "- archive_semantic_hash:",
@@ -91,7 +93,7 @@ def _pack_rows(text: str, query: str) -> list[dict[str, Any]]:
             )
         ):
             continue
-        overlaps = sorted(term for term in query_terms if term in lower)
+        overlaps = [] if "evidence gap" in section.lower() else sorted(term for term in query_terms if term in lower)
         guardrail = any(signal in lower for signal in _GUARDRAIL_SECTIONS)
         path_match = _PATH_RE.search(line)
         path = path_match.group(1) if path_match else None
@@ -107,7 +109,8 @@ def _pack_rows(text: str, query: str) -> list[dict[str, Any]]:
             elif normalized_path.startswith("docs/") or "/" not in normalized_path:
                 score += 5
         evidence_text = line.split("): ", 1)[-1] if "): " in line else line
-        signature = " ".join(evidence_text.lower().split())
+        anchors = evidence.cited_events(line)
+        signature = ("id:" + anchors[0]) if anchors else " ".join(evidence_text.split())
         rows.append(
             {
                 "line": line,
@@ -136,7 +139,7 @@ def _render(query: str, source_hash: str, rows: list[dict[str, Any]], budget: in
     header = [
         "# ITHZ Focus Context Pack",
         "",
-        f"- objective: {query}",
+        f"- objective: {evidence.byte_prefix(evidence.safe_line(query), min(budget//5, 400))}",
         "- done: enough evidence to choose the next source files or action",
         "- non_goals: exhaustive project summary or broad source dump",
         "- route: use this working set first; broaden only when the evidence gap says so",
@@ -183,10 +186,57 @@ def _render(query: str, source_hash: str, rows: list[dict[str, Any]], budget: in
     if not selected:
         body.append("- No evidence row fits the requested budget.")
     text = "\n".join(header + body + footer).rstrip() + "\n"
+    if _byte_len(text) > budget:
+        text, _ = evidence.bounded_lines(text, budget)
+        selected = []
     return text, selected
 
 
 def focus_context_pack_from_source(
+    source_pack: dict[str, Any],
+    query: str,
+    target_bytes: int = DEFAULT_TARGET_BYTES,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+) -> dict[str, Any]:
+    """Account for evidence actually emitted, including the compact-source branch."""
+    if target_bytes < 1000 or max_bytes < target_bytes:
+        raise ValueError("invalid_focus_budget")
+    ids = evidence.requested(query)
+    if source_pack.get("exact_evidence") and ids == source_pack.get("requested_ids"):
+        # Native selection already protected each citation. No second summarization.
+        raw = str(source_pack["text"])
+        text, clipped = evidence.bounded_lines(raw, max_bytes)
+        n = _byte_len(text)
+        result = {**source_pack, "text": text, "bytes": n, "schema": FOCUS_PACK_SCHEMA,
+                  "source_pack_bytes": _byte_len(raw), "source_pack_hash": _source_hash(source_pack),
+                  "source_pack_truncated": bool(source_pack.get("truncated")),
+                  "target_bytes": target_bytes, "budget_used": n,
+                  "budget_tier": "exact" if n <= target_bytes else "expanded",
+                  "escalated": n > target_bytes, "escalation_reason": "preserve_exact_evidence" if n > target_bytes else None,
+                  "estimated_tokens": math.ceil(n / 4), "estimated_tokens_saved_vs_source": 0,
+                  "bytes_saved_vs_source": _byte_len(raw)-n, "selected_files": []}
+        if clipped:
+            receipts = [r for r in result["source_receipts"] if r["event_id"] in evidence.cited_events(text)]
+            result.update(evidence.delivery(ids, receipts, result["evidence_gaps"], "byte_budget", result["excerpt_ids"]))
+            result.update(truncated=True, fallback_required=True, complete=False, source_receipts=receipts)
+        result["query_term_coverage"] = round(len(result["delivered_ids"])/max(len(ids), 1), 4)
+    else:
+        result = _focus(source_pack, query, target_bytes, max_bytes)
+        seen = list(dict.fromkeys(evidence.cited_events(result["text"])))
+        result.update(generation=source_pack.get("generation"), delivered_ids=seen,
+                      unicode_warnings=[key for key in source_pack.get("unicode_warnings", []) if key in seen])
+        # Plain source packs cannot certify origins based on untrusted text alone.
+        if ids:
+            result.update(evidence.delivery(ids, [], [{"id": k, "reason": "exact_origin_unavailable"} for k in ids]))
+        truncated = bool(source_pack.get("truncated") or result.get("source_pack_truncated"))
+        fallback = bool(result["fallback_required"] or source_pack.get("fallback_required") or truncated)
+        result.update(fallback_required=fallback, complete=not fallback, truncated=truncated, selection_only=True)
+    observability.sources(evidence.cited_events(result["text"]))
+    result["focus_pack_hash"] = stable_json_hash({k: v for k, v in result.items() if k != "focus_pack_hash"})
+    return result
+
+
+def _focus(
     source_pack: dict[str, Any],
     query: str,
     target_bytes: int = DEFAULT_TARGET_BYTES,

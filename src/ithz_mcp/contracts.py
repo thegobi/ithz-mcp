@@ -20,6 +20,8 @@ REQUIRED = {
     "archive_zone_status": "active_memory_zone", "archive_memory_index_status": "event_count",
     "workflow_profile_status": "exists", "durable_instruction_status": "exists",
     "can_i_claim": "can_claim", "rag_status": "index_exists", "memory_integrity_status": "schema",
+    "archive_get_evidence": "found generation entry_base64 entry_sha256 source",
+    "archive_correct_event": "appended operation_id replayed event update",
     "archive_append_event": "appended operation_id replayed event update",
     "archive_append_memory_record": "appended accepted active event update",
     "archive_finalize_task": "finalized", "archive_auto_checkpoint": "finalized",
@@ -88,7 +90,8 @@ def describe(tool, read_only):
         out["if"] = {"properties": {"_ithz": {"properties": {"complete": {"const": True}}}}}
         out["then"] = {"required": keys}
         types = {"rows": "array", "value": "array", "text": "string", "bytes": "integer",
-                 "operation_id": "string", "case_id": "string", "final_verdict": "string",
+                 "found": "boolean", "entry_base64": "string", "entry_sha256": "string", "source": "object",
+                 "generation": "string", "operation_id": "string", "case_id": "string", "final_verdict": "string",
                  "configured": "boolean", "passed": "boolean", "ready_for_pr": "boolean",
                  "records": "array", "errors": "array", "ledger_verification": "object",
                  "manifest": "object", "evidence": "object", "recorded": "boolean",
@@ -165,6 +168,8 @@ def describe_delivery(data, method, info, args, offset, more, count, next_cursor
     absent |= data.get("index_exists") is False and data.get("storage_profile") != "native-archive"
     shortened = bool(data.get("truncated") or data.get("budget_truncated") or data.get("not_delivered") or more)
     partial = any(data.get(k) for k in ("fallback_required", "missing_evidence", "preflight_only", "queued"))
+    if data.get("found") is False and method == "ithz_archive_get_evidence":
+        partial = True
     partial |= data.get("complete") is False
     if isinstance(data.get("ledger_verification"), dict) and data["ledger_verification"].get("valid") is False:
         invalid = True
@@ -187,14 +192,17 @@ def describe_delivery(data, method, info, args, offset, more, count, next_cursor
         total = None
     if type(total) is not int:
         total = None
-    gen = info.get("generation_after") or data.get("generation")
+    gen = data.get("generation") or info.get("generation_after")
     settings = {k: {"requested": args[k], "effective": min(args[k], CONTEXT_LIMIT)}
                 for k in ("target_bytes", "max_bytes") if type(args.get(k)) is int}
+    if method == "ithz_archive_get_context_pack" and "target_bytes" in settings and "max_bytes" in settings:
+        settings["target_bytes"]["effective"] = settings["max_bytes"]["effective"]
+        settings["target_bytes"]["overridden"] = True
     return {
         "schema": "ithz.delivery.v1", "budgets": settings, "tool": method, "status": state,
         "complete": state in {"complete", "empty"}, "count": count, "total": total,
         "offset": offset, "next_cursor": next_cursor, "truncated": shortened,
-        "generation": gen, "source": "archive" if gen else "tool",
+        "generation": gen, "source": data.get("generation_kind", "archive") if gen else "tool",
         "validity": ("invalid_or_unavailable" if state == "invalid_source" else
                      "stale" if state == "stale" else "data_only"),
         "request_id": info["request_id"], "operation_id_hash": info.get("operation_id_hash"),
@@ -256,6 +264,10 @@ def tool_result(req_id, method, args, value, info, budget):
         if n is not None:
             count = end - offset
             body[field] = rows[offset:end]
+            if body.get("requested_ids"):
+                from . import evidence
+                body.update(evidence.delivery(data["requested_ids"], body[field], data.get("evidence_gaps", []),
+                                              "byte_budget" if end < n or offset else "result_limit"))
             observability.sources(r.get("event_id") for r in body[field] if isinstance(r, dict))
             if end < n:
                 next_cursor = f"{identity}:{end}"
@@ -320,6 +332,13 @@ def classify(exc):
         return "not_authorized", "error"
     if isinstance(exc, FileNotFoundError):
         return "source_unavailable", "invalid_source"
+    if isinstance(exc, ValueError) and str(exc) in {
+            "legacy_record_time_unavailable", "use_one_historical_cutoff", "event_cutoff_unavailable",
+            "invalid_event_cutoff", "nonmonotonic_record_time", "explicit_time_offset_required",
+            "cursor_requires_matching_generation", "record_bytes_or_offset_mismatch",
+            "correction_target_unavailable", "correction_requires_new_clean_text",
+            "invalid_or_too_large_event_range", "too_many_or_oversize_identifiers", "too_many_search_terms"}:
+        return str(exc), "invalid_source"
     if isinstance(exc, ValueError):
         return "invalid_input_or_source", "invalid_source"
     if isinstance(exc, OSError):

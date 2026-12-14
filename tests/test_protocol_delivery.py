@@ -147,6 +147,29 @@ class Protocol(unittest.TestCase):
             self.assertNotEqual(result["result"]["structuredContent"].get("commit_state"), "committed")
             self.assertFalse(any(self.project.iterdir()))
 
+    @unittest.skipUnless(os.environ.get("ITHZ_NATIVE_EXE"), "native codec required")
+    def test_valid_first_append_and_repeat_in_both_profiles(self):
+        for profile in ("legacy", "native-archive"):
+            for direct in (True, False):
+                dest = self.project / f"{profile}{direct}"
+                dest.mkdir()
+                spec = {"kind": "note", "text": "first Δ", "operation_id": "op-1"}
+                name = "ithz_archive_append_event"
+                req = frame(name, spec)
+                if direct:
+                    req.update(method=name, params=spec)
+                for repeat in (False, True):
+                    result = server.handle_line(json.dumps(req), dest, profile, "write-enabled")
+                    body = result["result"]
+                    if not direct:
+                        self.assertFalse(body["isError"], result)
+                        body = body["structuredContent"]
+                    self.assertEqual(body["event_count"], 1)
+                    self.assertIs(body["replayed"], repeat)
+                    self.assertIs(body["appended"], not repeat)
+                    self.assertEqual(body["event"]["text"], spec["text"])
+                    self.assertTrue((dest / "project.ithz").is_file())
+
     def test_effective_arguments_are_singular_and_match(self):
         from ithz_mcp import mcp_config
         cfg = self.root / "sample.json"
