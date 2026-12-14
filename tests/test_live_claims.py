@@ -72,8 +72,9 @@ class LiveClaims(unittest.TestCase):
 
     def issue(self, mid, **updates):
         source = self.source
-        r = candidate(memory_id=mid, kind="claim", created_by="worker", statement="Scoped conclusion " + mid,
-                      source_event_ids=[source["event_id"]], **updates)
+        options = dict(memory_id=mid, kind="claim", created_by="worker", statement="Scoped conclusion " + mid,
+                       source_event_ids=[source["event_id"]])
+        r = candidate(**{**options, **updates})
         with patch("test_memory_trust.Ed25519PrivateKey") as fake:
             fake.generate.side_effect = self.keys
             record, self.policy, _ = signed_candidate(r, {"event:" + source["event_id"]: source})
@@ -115,6 +116,33 @@ class LiveClaims(unittest.TestCase):
         self.policy["revoked_receipts"] = [stable_json_hash(new["support_receipt"])]
         self.pin()
         self.assertEqual(ledger.list_allowed_claims(self.root)["rows"], [])
+
+    def test_any_active_block_vetoes_text_and_both_aliases(self):
+        record, event = self.issue("case-one")
+        for i in range(2):
+            self.issue(f"ban-{i}", kind="blocked_claim", policy_class="hard",
+                       human_approval_ids=["approval-1"], statement=record["statement"])
+            for q in (record["statement"], event["event_id"], record["memory_id"]):
+                self.assertFalse(ledger.can_i_claim(self.root, q)["can_claim"])
+                result = ledger.get_claim_evidence(self.root, q)
+                self.assertEqual(len(result["exact_blocking_events"]), i + 1)
+                self.assertEqual(result["blocked_match"]["status"], "active_scoped_block")
+
+    def test_cited_claim_is_not_raw_or_hard_policy(self):
+        record, parent = self.issue("first", policy_class="hard", human_approval_ids=["approval-1"])
+        self.source = parent
+        self.issue("second")
+        before = sha256_file(self.root / "project.ithz")
+        with self.assertRaisesRegex(ValueError, "invalidates_own_support"):
+            self.issue("third", valid_from="2026-09-02T00:00:00Z",
+                       supersedes=[parent["event_id"]], supersession_reason="newer review")
+        self.assertEqual(before, sha256_file(self.root / "project.ithz"))
+        result = build_evidence_views(store.native_archive_current_projection(self.root))
+        self.assertFalse(result["diversity_receipt"]["valid"])
+        self.assertFalse(result["diversity_receipt"]["required_policy_coverage"])
+        for role in ("opponent_cross", "opponent_blind_first", "opponent_fallback"):
+            packet = sealed_evidence_for_role({"evidence_views": result}, role)
+            self.assertNotIn(record["statement"], json.dumps(packet))
 
     def test_unsigned_ledger_does_not_grant_acceptance(self):
         ledger.add_claim(self.root, "An observation", claim_id="sample")

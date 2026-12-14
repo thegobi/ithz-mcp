@@ -372,14 +372,14 @@ def command_archive_finalize_task(args: argparse.Namespace) -> int:
             args.native_exe,
             args.memory_zone,
             args.memory_zone_path,
-            args.include_git,
+            args.include_git, operation_id=args.operation_id, expected_archive_sha256=args.expected_archive_sha256,
         )
     )
     return 0
 
 
 def command_archive_finalize_task_worker(args: argparse.Namespace) -> int:
-    emit(run_archive_finalize_task_worker(Path(args.input)))
+    emit(run_archive_finalize_task_worker(Path(args.input), args.request_hash))
     return 0
 
 
@@ -488,7 +488,8 @@ def command_archive_record_cross_zone_event(args: argparse.Namespace) -> int:
 
 
 def command_archive_append_event(args: argparse.Namespace) -> int:
-    emit(archive_append_event(require_project(args.project), args.kind, args.text, args.source, args.tag or [], args.native_exe, args.memory_zone, args.memory_zone_path, args.include_git))
+    emit(archive_append_event(require_project(args.project), args.kind, args.text, args.source, args.tag or [], args.native_exe, args.memory_zone, args.memory_zone_path, args.include_git,
+                              operation_id=args.operation_id, expected_archive_sha256=args.expected_archive_sha256))
     return 0
 
 
@@ -1452,10 +1453,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--native-exe")
     p.add_argument("--memory-zone", choices=["nearest", "current", "parent"], default="nearest")
     p.add_argument("--memory-zone-path", help="Explicit project directory or project.ithz path.")
+    p.add_argument("--operation-id")
+    p.add_argument("--expected-archive-sha256")
     p.set_defaults(func=command_archive_finalize_task)
 
     p = sub.add_parser("archive-finalize-task-worker")
     p.add_argument("--input", required=True)
+    p.add_argument("--request-hash", required=True)
     p.set_defaults(func=command_archive_finalize_task_worker)
 
     p = sub.add_parser("workflow-profile-status")
@@ -1563,6 +1567,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--native-exe")
     p.add_argument("--memory-zone", choices=["nearest", "current", "parent"], default="nearest")
     p.add_argument("--memory-zone-path", help="Explicit project directory or project.ithz path.")
+    p.add_argument("--operation-id")
+    p.add_argument("--expected-archive-sha256")
     p.set_defaults(func=command_archive_append_event)
 
     p = sub.add_parser("durable-instruction-status")

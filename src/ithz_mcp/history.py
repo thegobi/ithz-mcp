@@ -154,11 +154,13 @@ def validate_manifest(manifest: dict, events: list[dict], raw: bytes) -> dict:
     return found
 
 
-def record(manifest, oid, request_hash, source, events, raw, additions, *, imported_id=None, recorded_utc=None):
+def record(manifest, oid, request_hash, source, events, raw, additions, *, imported_id=None, recorded_utc=None, checkpoint=None):
     chain = manifest.setdefault(CHAIN, [])
     item = {"id_hash": imported_id or digest_id(oid), "request_hash": request_hash, "source_generation": source,
             "first": len(events) - len(additions) + 1, "last": len(events), "recorded_utc": recorded_utc or now(),
             "events_hash": stable_json_hash(additions), "parent": chain[-1]["hash"] if chain else None}
+    if checkpoint is not None:
+        item["checkpoint"] = checkpoint
     item["hash"] = stable_json_hash(item)
     chain.append(item)
     manifest["history_sha256"] = hashlib.sha256(raw).hexdigest()

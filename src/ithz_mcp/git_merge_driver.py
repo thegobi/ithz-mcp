@@ -172,7 +172,7 @@ def _merge_events(base: list[dict[str, Any]], ours: list[dict[str, Any]], theirs
     # Equal row contents are not necessarily the same operation. Retain the full
     # range of an independently receipted append, including equivalent observations.
     def identities(chain):
-        return {i: (r["id_hash"], r["request_hash"], r["first"], r["last"], r["events_hash"])
+        return {i: (r["id_hash"], r["request_hash"], r["first"], r["last"], r["events_hash"], r.get("checkpoint"))
                 for r in chain for i in range(r["first"]-1, r["last"])}
     left, right = identities(ours_receipts), identities(theirs_receipts)
     while common < min(len(ours), len(theirs)) and ours[common] == theirs[common]:
@@ -206,6 +206,10 @@ def _extend_receipts(manifest, other, merged, start, raw):
             continue
         if item["first"] <= offset or item["id_hash"] in known:
             raise ValueError("ambiguous_operation_identity")
+        # Bundled effects have snapshot labels, history coordinates or
+        # prompt identities tied to the originating branch. Never detach them.
+        if "checkpoint" in item:
+            raise ValueError("bundled_checkpoint_requires_explicit_reconciliation")
         n = item["last"] - item["first"] + 1
         # Unreceipted historical records can precede a branch's first V1 receipt.
         first = start + item["first"] - offset - 1

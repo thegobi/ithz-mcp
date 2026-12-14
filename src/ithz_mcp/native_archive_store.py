@@ -2425,6 +2425,16 @@ def archive_append_memory_record(
             supersession_receipts.append(receipt)
         else:
             supersession_receipts.append(validate_supersession(normalized, target_record, str(target.get("event_id"))))
+    # Compute the transitive live dependency set before removing a target.
+    # A successor must not invalidate the very support required to admit it.
+    dependent = {str(by_id[k]["event_id"]) for k in normalized.get("supersedes", []) if k in by_id}
+    if dependent:
+        for prior_event in visible:
+            earlier = prior_event.get("_verified_memory_record") or {}
+            if dependent.intersection(earlier.get("source_event_ids", [])):
+                dependent.add(prior_event["event_id"])
+        if dependent.intersection(normalized.get("source_event_ids", [])):
+            raise ValueError("supersession_invalidates_own_support")
     supersession_valid = all(bool(receipt.get("valid")) for receipt in supersession_receipts)
     accepted = bool(gate.get("accepted")) and supersession_valid
 
@@ -2548,6 +2558,8 @@ def archive_append_events(
     manifest_extra: dict[str, Any] | None = None,
     expected_archive_sha256: str | None = None,
     operation_id: str | None = None,
+    *,
+    _checkpoint=None,
 ) -> dict[str, Any]:
     if not event_specs:
         raise ValueError("at_least_one_event_required")
@@ -2563,6 +2575,11 @@ def archive_append_events(
         raise ValueError("protected_manifest_field")
     oid = history.operation_id(operation_id)
     request_hash = history.request_digest(event_specs, extra_updates, manifest_extra, include_git)
+    if _checkpoint is not None:
+        history.strict_value(_checkpoint)
+        if extra_updates or manifest_extra:
+            raise ValueError("checkpoint_cannot_override_layers")
+        request_hash = stable_json_hash({"base": request_hash, "bundle": _checkpoint})
     active_zone = resolve_memory_zone(project, memory_zone, memory_zone_path)
     active_root = Path(active_zone.active_root)
     if not project_archive_path(active_root).exists():
@@ -2599,6 +2616,7 @@ def archive_append_events(
             return {"appended": False, "appended_count": 0, "replayed": True, "operation_id": oid,
                     "active_memory_zone": active_zone.active_memory_zone, "event_count": len(events),
                     "events": events[previous["first"]-1:previous["last"]],
+                    **({"checkpoint": previous["checkpoint"]} if _checkpoint is not None else {}),
                     "current_index_hash": manifest.get("current_index_hash"),
                     "memory_synthesis_hash": manifest.get("memory_synthesis_hash"),
                     "project_ledger_hash": manifest.get("project_ledger_hash"),
@@ -2607,8 +2625,18 @@ def archive_append_events(
         if expected_archive_sha256 is not None and current_hash != expected_archive_sha256:
             raise GenerationConflict("archive evidence precondition failed; candidate must be revalidated")
         event_count_before = len(events)
-        appended = _prepare_appends(event_specs, events, git)
         prompt_rows = _load_archive_jsonl_optional(active_root, PROMPT_LOG_PATH, str(exe))
+        pending = list(event_specs)
+        prompt_record = None
+        if _checkpoint is not None and _checkpoint.get("prompt") is not None:
+            number = history.prompt_high_water(prompt_rows, manifest.get("prompt_id_high_water", 0)) + 1
+            prompt_record = _number_prompt(_checkpoint["prompt"], number)
+            pending.append(_prompt_link(prompt_record))
+            prompt_rows = [*prompt_rows, prompt_record]
+            manifest["prompt_id_high_water"] = number
+            manifest["prompt_record_count"] = len(prompt_rows)
+            manifest["prompt_summary_index_hash"] = _derive_prompt_summary_index(prompt_rows)["prompt_summary_index_hash"]
+        appended = _prepare_appends(pending, events, git)
         if extra_updates and WORKFLOW_PROMPT_LOG_PATH in extra_updates:
             original = _load_archive_jsonl_optional(active_root, WORKFLOW_PROMPT_LOG_PATH, str(exe))
             workflow = history.rows(extra_updates[WORKFLOW_PROMPT_LOG_PATH])
@@ -2673,7 +2701,26 @@ def archive_append_events(
         )
         updates = _layer_update_bytes(events, prompt_rows, commit_start_index=event_count_before + 1, layers=layers)
         updates[EVENT_LOG_PATH] = history.append_bytes(raw_log, _jsonl_bytes(appended))
-        op = history.record(manifest, oid, request_hash, current_hash, events, updates[EVENT_LOG_PATH], appended)
+        receipt = None
+        if _checkpoint is not None:
+            if prompt_record:
+                updates[PROMPT_LOG_PATH] = history.append_bytes(pinned.inventory().get(PROMPT_LOG_PATH, b""),
+                                                                 _jsonl_bytes([prompt_record]))
+            snap = None
+            if _checkpoint["create_snapshot"]:
+                snap = _snapshot_policy(_checkpoint["mode"], pinned.size, active_zone.active_memory_zone)
+                if snap is None:
+                    staged = _stage_snapshot(manifest, updates, _snapshot_index(active_root, str(exe)),
+                                             events, prompt_rows, layers, _checkpoint["label"])
+                    snap = {"snapshot_created": True, "snapshot_count": manifest["snapshot_count"],
+                            "snapshot_id": staged["snapshot_id"], "snapshot_hash": staged["snapshot_hash"]}
+            receipt = {"schema": "ithz.checkpoint.v1",
+                       "checkpoint_hash": _checkpoint["checkpoint_hash"], "snapshot": snap,
+                       "memory_synthesis_hash": synthesis["memory_synthesis_hash"],
+                       "prompt_id": prompt_record["prompt_id"] if prompt_record else None,
+                       "prompt_hash": stable_json_hash(prompt_record) if prompt_record else None}
+        op = history.record(manifest, oid, request_hash, current_hash, events, updates[EVENT_LOG_PATH], appended,
+                            checkpoint=receipt)
         if extra_updates:
             updates.update(extra_updates)
         updates["manifest.json"] = dump_pretty(manifest).encode("utf-8")
@@ -2695,6 +2742,7 @@ def archive_append_events(
             "operation_id": oid,
             "active_memory_zone": active_zone.active_memory_zone,
             "events": appended,
+            **({"checkpoint": receipt} if receipt else {}),
             "appended_count": len(appended),
             "event_count": len(events),
             "current_index_hash": index["current_index_hash"],
@@ -2887,51 +2935,35 @@ def _snapshot_auto_max_archive_bytes() -> int:
         return DEFAULT_SNAPSHOT_AUTO_MAX_ARCHIVE_BYTES
 
 
-@generations.consistent
-@control.protect("archive")
-def archive_create_snapshot(
-    project: Path,
-    label: str = "manual",
-    native_exe: str | None = None,
-    memory_zone: str = "nearest",
-    memory_zone_path: str | None = None,
-    mode: str = "full",
-) -> dict[str, Any]:
-    active_zone = resolve_memory_zone(project, memory_zone, memory_zone_path)
-    active_root = Path(active_zone.active_root)
-    archive = project_archive_path(active_root)
-    if not archive.exists():
-        raise FileNotFoundError(f"{archive} does not exist")
+def _snapshot_policy(mode, archive_bytes, active_zone):
     mode = (mode or "full").lower()
     if mode in {"off", "none", "defer"}:
         return {
             "snapshot_created": False,
             "snapshot_deferred": mode == "defer",
-            "active_memory_zone": active_zone.active_memory_zone,
+            "active_memory_zone": active_zone,
             "reason": "snapshot_mode_" + mode,
         }
     if mode == "auto":
-        archive_bytes = archive.stat().st_size
         max_bytes = _snapshot_auto_max_archive_bytes()
         if max_bytes and archive_bytes > max_bytes:
             return {
                 "snapshot_created": False,
                 "snapshot_deferred": True,
-                "active_memory_zone": active_zone.active_memory_zone,
+                "active_memory_zone": active_zone,
                 "reason": "large_archive_snapshot_deferred",
                 "archive_bytes": archive_bytes,
                 "auto_max_archive_bytes": max_bytes,
             }
     elif mode != "full":
         raise ValueError("unsupported_snapshot_mode")
-    exe = locate_native_ithz(native_exe)
-    current_hash = generations.view(archive, exe).sha
-    events = _memory_events(active_root, str(exe))
-    prompt_rows = _load_archive_jsonl_optional(active_root, PROMPT_LOG_PATH, str(exe))
-    layers = _derive_layered_indexes(events, prompt_rows)
+    return None
+
+
+def _stage_snapshot(manifest, updates, snapshot_index, events, prompt_rows, layers, label):
+    history.strict_value(label)
     index = layers["current_index"]
     synthesis = layers["memory_synthesis"]
-    snapshot_index = _snapshot_index(active_root, str(exe))
     snapshot_id = f"snapshot_{len(snapshot_index.get('snapshots', [])) + 1:06d}"
     snapshot = {
         "schema": "ithz_mcp_memory_snapshot_v1",
@@ -2949,21 +2981,46 @@ def archive_create_snapshot(
     snapshots.append({k: snapshot[k] for k in ("snapshot_id", "label", "event_count", "current_index_hash", "memory_synthesis_hash", "snapshot_hash", "prompt_count")})
     snapshot_index["snapshots"] = snapshots
     snapshot_index["snapshot_index_hash"] = stable_json_hash({"snapshots": snapshots})
-    manifest = _load_archive_json(active_root, "manifest.json", str(exe))
     manifest["snapshot_count"] = len(snapshots)
     manifest["latest_snapshot_id"] = snapshot_id
     manifest["current_index_hash"] = index["current_index_hash"]
     manifest["memory_synthesis_hash"] = synthesis["memory_synthesis_hash"]
+    updates[f"snapshots/{snapshot_id}.json"] = dump_pretty(snapshot).encode()
+    updates[SNAPSHOT_INDEX_PATH] = dump_pretty(snapshot_index).encode()
+    return snapshot
+
+
+@generations.consistent
+@control.protect("archive")
+def archive_create_snapshot(
+    project: Path,
+    label: str = "manual",
+    native_exe: str | None = None,
+    memory_zone: str = "nearest",
+    memory_zone_path: str | None = None,
+    mode: str = "full",
+) -> dict[str, Any]:
+    active_zone = resolve_memory_zone(project, memory_zone, memory_zone_path)
+    active_root = Path(active_zone.active_root)
+    archive = project_archive_path(active_root)
+    if not archive.exists():
+        raise FileNotFoundError(f"{archive} does not exist")
+    history.strict_value(label)
+    deferred = _snapshot_policy(mode, archive.stat().st_size, active_zone.active_memory_zone)
+    if deferred:
+        return deferred
+    exe = locate_native_ithz(native_exe)
+    current_hash = generations.view(archive, exe).sha
+    events = _memory_events(active_root, str(exe))
+    prompt_rows = _load_archive_jsonl_optional(active_root, PROMPT_LOG_PATH, str(exe))
+    layers = _derive_layered_indexes(events, prompt_rows)
+    manifest = _load_archive_json(active_root, "manifest.json", str(exe))
     _check_history(active_root, str(exe), events, manifest)
-    updates = _layer_update_bytes(events, prompt_rows)
+    updates = _layer_update_bytes(events, prompt_rows, layers=layers)
     updates.pop(EVENT_LOG_PATH)
-    updates.update(
-        {
-            f"snapshots/{snapshot_id}.json": dump_pretty(snapshot).encode("utf-8"),
-            SNAPSHOT_INDEX_PATH: dump_pretty(snapshot_index).encode("utf-8"),
-            "manifest.json": dump_pretty(manifest).encode("utf-8"),
-        }
-    )
+    snapshot = _stage_snapshot(manifest, updates, _snapshot_index(active_root, str(exe)), events,
+                               prompt_rows, layers, label)
+    updates["manifest.json"] = dump_pretty(manifest).encode()
     update = update_archive_files_bytes(
         active_root,
         updates,
@@ -2971,7 +3028,7 @@ def archive_create_snapshot(
         "safe",
         current_hash,
     )
-    return {"snapshot_created": True, "active_memory_zone": active_zone.active_memory_zone, "snapshot": snapshot, "snapshot_count": len(snapshots), "update": update}
+    return {"snapshot_created": True, "active_memory_zone": active_zone.active_memory_zone, "snapshot": snapshot, "snapshot_count": manifest["snapshot_count"], "update": update}
 
 
 # A small, versioned lexical vocabulary, not a translation model. Synonym-only
@@ -3512,7 +3569,56 @@ def native_archive_context_pack(project: Path, query: str, max_bytes: int = 2000
     }
 
 
+def _prompt_template(prompt_file, response_file, task, mode):
+    history.strict_value([task, mode])
+    if mode == "off":
+        return None
+    if mode not in {"summary", "full-redacted", "full-local-only"}:
+        raise ValueError("unsupported_prompt_memory_mode")
+    prompt_text = prompt_file.read_text(encoding="utf-8")
+    response_text = response_file.read_text(encoding="utf-8")
+    task = sanitize_text(task)
+    prompt_redaction = redact_text(prompt_text)
+    response_redaction = redact_text(response_text)
+    local_only = mode == "full-local-only"
+    if local_only and (prompt_redaction["redacted"] or response_redaction["redacted"]):
+        raise ValueError("local_only_prompt_memory_secret_like_content_blocked")
+    prompt_summary = _summarize_text(prompt_redaction["text"], "prompt")
+    response_summary = _summarize_text(response_redaction["text"], "response")
+    return {
+        "schema": "ithz_prompt_memory_record_v1",
+        "task": task,
+        "mode": mode,
+        "local_only": local_only,
+        "prompt_hash": stable_json_hash({"prompt": prompt_text}),
+        "response_hash": stable_json_hash({"response": response_text}),
+        "semantic_prompt_hash": stable_json_hash({"task": task, "mode": mode, "prompt_summary": prompt_summary, "response_summary": response_summary}),
+        "prompt_summary": prompt_summary,
+        "response_summary": response_summary,
+        "redaction_status": redaction_status(prompt_redaction, response_redaction),
+        "redaction_hits": sorted(set(prompt_redaction["hits"] + response_redaction["hits"])),
+        "team_sync_allowed": not local_only,
+    }
+
+
+def _prompt_link(record):
+    return {"kind": "note", "source": "end_task_checkpoint",
+            "text": (f"Prompt memory linked: prompt_id={record['prompt_id']} "
+                     f"response_id={record['response_id']} mode={record['mode']}"),
+            "tags": ["end_task", "checkpoint", "prompt_memory"],
+            "metadata": {"prompt_id": record["prompt_id"], "response_id": record["response_id"],
+                         "redaction_status": record["redaction_status"], "prompt_memory_mode": record["mode"]}}
+
+
+def _number_prompt(template, next_id):
+    record_id = f"pr_{next_id:06d}"
+    prompt_id = f"prompt_{record_id[3:]}"
+    response_id = f"response_{record_id[3:]}"
+    return {**template, "record_id": record_id, "prompt_id": prompt_id, "response_id": response_id}
+
+
 @generations.consistent
+@control.protect("archive")
 def native_archive_record_prompt_response(
     project: Path,
     prompt_file: Path,
@@ -3523,22 +3629,12 @@ def native_archive_record_prompt_response(
     memory_zone: str = "nearest",
     memory_zone_path: str | None = None,
 ) -> dict[str, Any]:
-    history.strict_value([task, mode])
-    if mode == "off":
+    template = _prompt_template(prompt_file, response_file, task, mode)
+    if template is None:
         return {"recorded": False, "mode": mode, "reason": "prompt_memory_off"}
-    if mode not in {"summary", "full-redacted", "full-local-only"}:
-        raise ValueError("unsupported_prompt_memory_mode")
     zone = resolve_memory_zone(project, memory_zone, memory_zone_path)
     project = Path(zone.active_root)
     exe = locate_native_ithz(native_exe)
-    prompt_text = prompt_file.read_text(encoding="utf-8")
-    response_text = response_file.read_text(encoding="utf-8")
-    task = sanitize_text(task)
-    prompt_redaction = redact_text(prompt_text)
-    response_redaction = redact_text(response_text)
-    local_only = mode == "full-local-only"
-    if local_only and (prompt_redaction["redacted"] or response_redaction["redacted"]):
-        raise ValueError("local_only_prompt_memory_secret_like_content_blocked")
     if not project_archive_path(project).exists():
         build_native_archive(project, str(exe))
     archive_sha256_before = generations.view(project_archive_path(project), exe).sha
@@ -3552,28 +3648,7 @@ def native_archive_record_prompt_response(
         rows = []
     manifest = _load_archive_json(project, "manifest.json", str(exe))
     next_id = history.prompt_high_water(rows, manifest.get("prompt_id_high_water", 0)) + 1
-    record_id = f"pr_{next_id:06d}"
-    prompt_id = f"prompt_{record_id[3:]}"
-    response_id = f"response_{record_id[3:]}"
-    prompt_summary = _summarize_text(prompt_redaction["text"], "prompt")
-    response_summary = _summarize_text(response_redaction["text"], "response")
-    record = {
-        "schema": "ithz_prompt_memory_record_v1",
-        "record_id": record_id,
-        "prompt_id": prompt_id,
-        "response_id": response_id,
-        "task": task,
-        "mode": mode,
-        "local_only": local_only,
-        "prompt_hash": stable_json_hash({"prompt": prompt_text}),
-        "response_hash": stable_json_hash({"response": response_text}),
-        "semantic_prompt_hash": stable_json_hash({"task": task, "mode": mode, "prompt_summary": prompt_summary, "response_summary": response_summary}),
-        "prompt_summary": prompt_summary,
-        "response_summary": response_summary,
-        "redaction_status": redaction_status(prompt_redaction, response_redaction),
-        "redaction_hits": sorted(set(prompt_redaction["hits"] + response_redaction["hits"])),
-        "team_sync_allowed": not local_only,
-    }
+    record = _number_prompt(template, next_id)
     rows.append(record)
     events = _memory_events(project, str(exe))
     layer_updates = _layer_update_bytes(events, rows)

@@ -6,10 +6,10 @@ from pathlib import Path
 from typing import Any
 
 
-VERSION = "0.1.0a21"
-BUILD_ID = "public-mcp38-development-workflow.20260928.1"
+VERSION = "0.1.0a22"
+BUILD_ID = "public-mcp39-reliability.20261214.1"
 PACKAGE_NAME = "ithz-mcp"
-PACKAGE_FILENAME = "ithz_mcp-0.1.0a21-py3-none-any.whl"
+PACKAGE_FILENAME = "ithz_mcp-0.1.0a22-py3-none-any.whl"
 PRODUCT = "ITHZ-MCP / ITHZ ContextDB"
 
 
@@ -61,13 +61,15 @@ def version_info() -> dict[str, Any]:
         try:
             loaded = json.loads(manifest.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
-                info.update(loaded)
+                if any(k in loaded and info[k] != loaded[k] for k in info):
+                    info["version_manifest_error"] = "identity_mismatch"
         except json.JSONDecodeError:
             info["version_manifest_error"] = "invalid_json"
-    commit = info.get("source_git_commit") or _git_commit(root)
+    checkout = (root / "src" / "ithz_mcp" / "__init__.py").resolve() == Path(__file__).resolve()
+    commit = _git_commit(root) if checkout else None
     if commit:
         info["source_git_commit"] = commit
-    dirty = _git_dirty(root)
+    dirty = _git_dirty(root) if checkout else None
     if dirty is not None:
         info["source_tree_dirty"] = dirty
     return info

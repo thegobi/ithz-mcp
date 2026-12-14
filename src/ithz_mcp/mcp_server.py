@@ -120,7 +120,7 @@ WORKFLOW_WRITE_TOOLS = {"ithz_workflow_prepare", "ithz_workflow_begin_step", "it
 LEGACY_TOOLS |= WORKFLOW_READ_TOOLS
 ARCHIVE_ONLY_TOOLS |= WORKFLOW_READ_TOOLS
 WRITE_TOOLS |= WORKFLOW_WRITE_TOOLS
-CONTROL_READ = {"ithz_authority_status", "ithz_task_status"}
+CONTROL_READ = {"ithz_authority_status", "ithz_task_status", "ithz_checkpoint_status"}
 CONTROL_WRITE = {"ithz_task_transition"}
 ARCHIVE_ONLY_TOOLS |= CONTROL_READ
 LEGACY_TOOLS |= CONTROL_READ
@@ -196,6 +196,8 @@ def _checkpoint_payload(project: Path, task: str, summary: str, params: dict[str
         "memory_zone": str(params.get("memory_zone", "nearest")),
         "memory_zone_path": params.get("memory_zone_path"),
         "include_git": bool(params.get("include_git", include_git_default)),
+        "operation_id": params.get("operation_id"),
+        "expected_archive_sha256": params.get("expected_archive_sha256"),
     }
 
 
@@ -205,25 +207,8 @@ def _maybe_queue_or_finalize_checkpoint(payload: dict[str, Any], params: dict[st
     queued, reason, signal = should_queue_checkpoint(project, str(payload["native_exe"]) if payload.get("native_exe") else None, async_mode)
     if queued:
         return queue_archive_finalize_task(payload, reason, signal)
-    return archive_finalize_task(
-        project=project,
-        task=str(payload["task"]),
-        summary=str(payload.get("summary", "")),
-        decisions=[str(v) for v in payload.get("decisions", [])],
-        gates=[str(v) for v in payload.get("gates", [])],
-        risks=[str(v) for v in payload.get("risks", [])],
-        next_steps=[str(v) for v in payload.get("next_steps", [])],
-        changed_files=[str(v) for v in payload.get("changed_files", [])],
-        commands=[str(v) for v in payload.get("commands", [])],
-        docs_impact=str(payload.get("docs_impact", "unknown")),
-        memory_impact=str(payload.get("memory_impact", "unknown")),
-        prompt_mode=str(payload.get("prompt_mode", "summary")),
-        create_snapshot=bool(payload.get("create_snapshot", False)),
-        snapshot_mode=str(payload.get("snapshot_mode", "auto")),
-        memory_zone=str(payload.get("memory_zone", "nearest")),
-        memory_zone_path=payload.get("memory_zone_path"),
-        include_git=bool(payload.get("include_git", False)),
-    )
+    from .task_checkpoint import archive_finalize_task_from_payload
+    return archive_finalize_task_from_payload(payload)
 
 
 def _status(project: Path, storage_profile: str = "legacy", server_mode: str = "read-only") -> dict[str, Any]:
@@ -554,6 +539,8 @@ def mcp_tool_schemas(storage_profile: str = "legacy", server_mode: str = "read-o
     from . import task_lifecycle as tasks
     identity = {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_@.:+/-]{0,159}$"}
     schemas.extend([
+        _tool_schema("ithz_checkpoint_status", "Read a project-scoped checkpoint job receipt, without starting work.",
+                     {"project": project_prop, "job_id": sha}, ["job_id"]),
         _tool_schema("ithz_authority_status", "Host admission status. Status and memory never grant permission.",
                      {"project": project_prop}),
         _tool_schema("ithz_task_status", "Read an admitted task revision. No dispatch or restart.",
@@ -628,6 +615,9 @@ def call_tool(method: str, params: dict[str, Any], default_project: Path, storag
             default_project, params, method, archive=bind) as project:
         if method in CONTROL_READ | CONTROL_WRITE:
             from . import control, task_lifecycle
+            if method == "ithz_checkpoint_status":
+                from .checkpoint_queue import status
+                return status(project, params["job_id"])
             if method == "ithz_authority_status":
                 return control.status(project)
             args = {k: v for k, v in params.items() if k != "project"}

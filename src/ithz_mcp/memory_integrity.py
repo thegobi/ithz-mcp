@@ -428,11 +428,28 @@ def build_evidence_views(
                 and _is_sha256(item.get("candidate_hash")) and _is_sha256(item.get("support_receipt_hash"))
                 and bool(item.get("source_bindings")))
 
-    hard_policy = [row for row in policy_candidates if row.get("policy_class") == "hard" and has_attestation(row)]
+    hard_policy = [row for row in policy_candidates if row.get("kind") in {"blocked_claim", "must_not_break", "forbidden_claim", "gate", "rule", "policy", "workflow"}
+                   and row.get("policy_class") == "hard" and has_attestation(row)]
     cautions = [row for row in policy_candidates if row not in hard_policy]
     attested = [row for row in abstractions if has_attestation(row)]
     counterevidence = _section_items(projection, COUNTEREVIDENCE_SECTIONS)
     raw_evidence = _projection_raw_evidence(projection) + _manifest_raw_evidence(review_manifest)
+    # A citation of a prior conclusion does not make that conclusion raw
+    # material. Bind by source identity AND classify the actual serialized event.
+    withheld = {item["item_id"] for item in abstractions}
+    derived_sources = set()
+    for row in raw_evidence:
+        if row.get("kind") != "archive_event":
+            continue
+        import json
+        try:
+            event = json.loads(row.get("content_text") or "null")
+        except (ValueError, TypeError):
+            event = None
+        typed = isinstance(event, dict) and (event.get("kind") in {"claim", "decision", "memory_candidate_quarantined"}
+                or (isinstance(event.get("metadata"), dict) and "memory_record" in event["metadata"]))
+        if typed or row["item_id"].removeprefix("event:") in withheld:
+            derived_sources.add(row["item_id"])
     # One shared delivery budget, with deduplication before it. Integrity is
     # retained when bytes are intentionally withheld for budget reasons.
     unique_raw: list[dict[str, Any]] = []
@@ -573,9 +590,13 @@ def build_evidence_views(
             "provider_identity_withheld": True,
         },
     }
-    withheld = {item["item_id"] for item in abstractions}
+    views["opponent_cross"]["raw_evidence"] = [
+        {**row, "content_verified": False, "content_delivered_to_role": False, "content_text": None,
+         "delivery_failure_reason": row.get("delivery_failure_reason") or "derived_conclusion_withheld"}
+        if row["item_id"] in derived_sources else row for row in raw_evidence]
     views["opponent_cross"]["counterevidence"] = [row for row in counterevidence
-            if row["item_id"] not in withheld and row.get("verification_state") != "active"]
+            if row["item_id"] not in withheld and row.get("verification_state") != "active"
+            and row.get("kind") not in {"claim", "decision", "memory_candidate_quarantined"} and not row.get("record_hash")]
     for role, view in views.items():
         view["action_authorized"] = False
         view["retrieved_content_is_data"] = True
@@ -612,7 +633,8 @@ def build_evidence_views(
         ),
         "model_diversity_not_treated_as_evidence_diversity": True,
         "schema_valid": all(isinstance(view, dict) and view.get("schema") == EVIDENCE_VIEW_SCHEMA for view in views.values()),
-        "role_isolation_valid": views["opponent_cross"]["verified_abstractions"] == [] and views["opponent_cross"].get("shared_current_projection_withheld") is True,
+        "role_isolation_valid": views["opponent_cross"]["verified_abstractions"] == [] and views["opponent_cross"].get("shared_current_projection_withheld") is True
+                and not derived_sources,
         "evidence_sufficient": bool(delivered_sources) and len(delivered_sources) == len(raw_evidence),
         "required_policy_coverage": bool(hard_policy) and all(policy_bound(row) for row in hard_policy),
         "independent_first_pass": False,

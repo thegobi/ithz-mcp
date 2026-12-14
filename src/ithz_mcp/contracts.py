@@ -17,6 +17,7 @@ PAGED = {"ithz_archive_search_context": "rows", "ithz_search_context": "value",
          "ithz_rag_search": "rows", "ccg_list_cases": "value"}
 STATUSES = ("complete", "empty", "partial", "truncated", "error", "invalid_source", "stale")
 REQUIRED = {
+    "checkpoint_status": "job_id status finalized complete",
     "authority_status": "schema protected state frozen action_authorized global_stop_enforced",
     "task_transition": "task_id state revision scope owner receipt_sha256 action_authorized replayed",
     "task_status": "task_id state revision scope owner receipt_sha256 action_authorized latest_revision",
@@ -73,6 +74,9 @@ def describe(tool, read_only):
     if name in PAGED:
         fields["page_cursor"] = {"type": "string", "pattern": "^[0-9a-f]{64}:[0-9]{1,9}$",
                                  "description": "Continuation of this read in the identical generation."}
+    if name in {"ithz_archive_auto_checkpoint", "ithz_archive_finalize_task"}:
+        fields.update(operation_id={"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"},
+                      expected_archive_sha256={"type": "string", "pattern": "^[a-f0-9]{64}$"})
     if name == "ithz_archive_append_event":
         fields.update(operation_id={"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"},
                       expected_archive_sha256={"type": "string", "pattern": "^[a-f0-9]{64}$"},
@@ -132,7 +136,7 @@ def keep_receipts(obj, depth=0):
     result = {}
     keep = ("status state appended appended_count accepted active finalized queued replayed task_id job_id "
             "operation_id operation_hash commit_id event_id event_count semantic_event_hash checkpoint_hash "
-            "request_hash memory_synthesis_hash archive_sha256_before archive_sha256_after workflow_id "
+            "snapshot_id snapshot_created snapshot_deferred request_hash memory_synthesis_hash archive_sha256_before archive_sha256_after workflow_id "
             "case_id verdict can_claim safe_verify_ok append_only_valid blocked complete profile_id "
             "fallback_required index_valid revision session ok final_verdict semantic_verdict valid "
             "memory_synthesis_valid project_ledger_valid approved advisory_only cross_lab_quorum "
@@ -180,6 +184,8 @@ def describe_delivery(data, method, info, args, offset, more, count, next_cursor
         invalid = True
     if data.get("error_code"):
         state = data.get("error_status", "error")
+    elif method == "ithz_checkpoint_status" and data.get("status") == "failed":
+        state = "error"
     elif invalid or absent:
         state = "invalid_source"
     elif data.get("stale") is True:

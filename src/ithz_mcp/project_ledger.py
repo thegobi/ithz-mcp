@@ -219,7 +219,7 @@ def _live_ledger(project: Path, native_exe=None):
                 record = {**record, "text": typed["statement"], "claim_id": typed["memory_id"],
                           "scope": typed["scope"], "applies_when": typed["applies_when"],
                           "does_not_apply_when": typed["does_not_apply_when"], "valid_until": typed["valid_until"],
-                          "source_event_ids": typed["source_event_ids"], "status": "active_scoped_support"}
+                          "source_event_ids": typed["source_event_ids"], "status": "active_scoped_block" if name == "blocked_claims" else "active_scoped_support"}
             elif name == "claims" and control.configured():
                 continue
             rows.append({**record, "verification_state": "active" if typed else "legacy_unverified_abstraction",
@@ -292,13 +292,29 @@ def get_claim_evidence(project: Path, query: str, native_exe: str | None = None)
     ledger = _live_ledger(project, native_exe)
     claims, blocked = ledger["claims"], ledger["blocked_claims"]
     allowed_match, allowed_score = _best_match(clean_query, claims)
-    blocked_match, blocked_score = _best_match(clean_query, blocked)
+    import unicodedata
+    def normalized(value):
+        return " ".join(unicodedata.normalize("NFC", value).casefold().split()) if isinstance(value, str) else ""
+
+    # A query by either identifier must inherit every restriction on the
+    # resolved statement. More than one matching restriction is still a veto.
+    aliases = {normalized(clean_query)}
+    if allowed_match:
+        aliases.update(normalized(allowed_match.get(k)) for k in ("claim_id", "text", "event_id"))
+    aliases.discard("")
+    matches = [r for r in blocked if any(normalized(r.get(k)) in aliases for k in ("claim_id", "text", "event_id"))]
+    if matches:
+        blocked_match, blocked_score = matches[0], 1.0
+    else:
+        blocked_match, blocked_score = max((_best_match(q, blocked) for q in sorted(aliases)),
+                                            key=lambda r: r[1], default=(None, 0.0))
     return sanitize_json_value(
         {
             "query": clean_query,
             "allowed_match": allowed_match,
             "allowed_match_score": round(allowed_score, 4),
             "blocked_match": blocked_match,
+            "exact_blocking_events": [r["event_id"] for r in matches],
             "blocked_match_score": round(blocked_score, 4),
             "supporting_gates": allowed_match.get("supporting_gates", []) if allowed_match else [],
             "blocking_gates": blocked_match.get("blocking_gates", []) if blocked_match else [],
