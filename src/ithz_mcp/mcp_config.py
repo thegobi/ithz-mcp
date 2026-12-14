@@ -139,7 +139,7 @@ def _server_from_config(config: dict[str, Any]) -> dict[str, Any]:
 
 def _effective(args):
     from .cli import build_parser
-    if not isinstance(args, list) or not all(isinstance(a, str) and "\\x00" not in a for a in args):
+    if not isinstance(args, list) or not all(isinstance(a, str) and "\x00" not in a for a in args):
         return None
     args = list(args)
     while args and args[0] in ("-I", "-B", "-u", "-X"):

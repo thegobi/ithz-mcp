@@ -76,6 +76,20 @@ class ExactEvidence(unittest.TestCase):
     def read(self, identifier, **opts):
         return evidence.get_evidence(self.project, identifier, **opts)
 
+    def test_multiline_general_pack_and_metadata_withheld(self):
+        pack = store.native_archive_context_pack(self.project, "strata")
+        self.assertIn("evt_000003", pack["unicode_warnings"])
+        self.assertGreater(len(pack["text"].splitlines()), 5)
+        with patch.object(store, "_secret_like_payload_paths", return_value=["$.metadata.commands[0]"]):
+            res = self.read("evt_000003")
+            self.assertTrue(res["found"])
+            self.assertFalse(res["complete"])
+            self.assertFalse(res["record_delivered"])
+            self.assertEqual(res["restricted_records"], ["evt_000003"])
+            self.assertNotIn("record", res)
+            self.assertNotIn("entry_base64", res)
+            self.assertEqual(res["source"]["text"], "strata \ufffd")
+
     def test_explicit_source_precedes_mentions_and_current(self):
         item = store.native_archive_search(self.project, "evt_000001", 1)["rows"][0]
         self.assertEqual(item["event_id"], "evt_000001")
@@ -119,6 +133,7 @@ class ExactEvidence(unittest.TestCase):
             page = self.read("evt_000006", offset=page["next_offset_bytes"], expected_archive_sha256=self.before)
             parts.append(base64.b64decode(page["entry_base64"]))
         raw = b"".join(parts)
+        self.assertFalse(raw.endswith((b"\n", b"\r")))
         self.assertEqual(hashlib.sha256(raw).hexdigest(), page["entry_sha256"])
         self.assertEqual(json.loads(raw)["text"], "😀μ" * 2500)
         store.archive_append_event(self.project, "note", "another")

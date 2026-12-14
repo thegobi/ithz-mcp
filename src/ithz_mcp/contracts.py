@@ -220,7 +220,7 @@ def _output(data):
     elif isinstance(data.get("text"), str) and any(k.endswith("pack_hash") for k in data):
         status = {k: meta[k] for k in ("status", "complete", "truncated", "generation")}
         status["budgets"] = meta["budgets"]
-        status.update({k: data[k] for k in ("fallback_required", "missing_evidence", "not_delivered")
+        status.update({k: data[k] for k in ("fallback_required", "missing_evidence", "not_delivered", "restricted_records", "excerpt_ids", "evidence_gaps")
                        if k in data})
         body = data["text"] + "\n\n[ITHZ delivery] " + encoded(status).decode("utf-8")
     else:

@@ -1595,7 +1595,7 @@ def archive_cross_zone_context_pack(
         if incomplete:
             pack.update(fallback_required=True, complete=False)
         return {**common, **pack, "rows": [r for r in rows if r["evidence_id"] in pack["delivered_ids"]]}
-    raw = "\\n".join(s[0] if isinstance(s, tuple) else s for s in sections) + "\\n"
+    raw = "\n".join(s[0] if isinstance(s, tuple) else s for s in sections) + "\n"
     text, clipped = evidence.bounded_lines(raw, max_bytes)
     lines = text.splitlines()
     delivered = [s[1] for n, s in enumerate(sections) if isinstance(s, tuple) and n < len(lines) and lines[n] == s[0]]
@@ -3417,7 +3417,7 @@ def native_archive_context_pack(project: Path, query: str, max_bytes: int = 2000
     else:
         lines.extend(["", "## Task-Relevant Current Memory"])
         lines.append("- No compiled memory synthesis layer found; run `archive-rebuild-derived-indexes` or `archive-compile-memory-synthesis`.")
-    text, clipped = evidence.bounded_lines(sanitize_text("\\n".join(lines) + "\\n"), max_bytes)
+    text, clipped = evidence.bounded_lines(sanitize_text("\n".join(lines) + "\n"), max_bytes)
     cited = evidence.cited_events(text)
     observability.sources(cited)
     excerpts = [r["event_id"] for r in selected_rows if r.get("event_id") in cited
@@ -3430,7 +3430,7 @@ def native_archive_context_pack(project: Path, query: str, max_bytes: int = 2000
         "delivered_ids": cited, "excerpt_ids": excerpts, "evidence_gaps": gaps,
         "deduplicated_ids": repeated, "fallback_required": incomplete, "truncated": clipped or bool(excerpts),
         "complete": not incomplete, "selection_only": True, "has_more": result["has_more"] or len(rows) > row_limit,
-        "unicode_warnings": [eid for eid in cited if "\\ufffd" in catalog.events[int(eid[4:])-1]["text"]],
+        "unicode_warnings": [eid for eid in cited if "\ufffd" in catalog.events[int(eid[4:])-1]["text"]],
         "active_memory_zone": zone.active_memory_zone,
         "context_pack_hash": stable_json_hash({"query": query, "text": text, "archive_semantic_hash": manifest.get("archive_semantic_hash")}),
     }

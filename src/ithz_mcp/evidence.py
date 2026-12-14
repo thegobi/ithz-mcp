@@ -6,7 +6,6 @@ import copy
 import hashlib
 import re
 import threading
-import unicodedata
 from datetime import datetime, timezone
 
 from . import generations, history, observability
@@ -337,8 +336,15 @@ def resolve(cat, project, exe, key, cutoff, current, *, historical=False):
         state["temporal_status"] = "snapshot"
     else:
         return denied("outside_cutoff" if numbers else "not_found")
-    if store._secret_like_payload_paths(record) or redaction_block_reason(text):
+    restricted = store._secret_like_payload_paths(record)
+    if redaction_block_reason(text) or redaction_block_reason(kind) or (restricted and
+            (record is not event or not all(p.startswith("$.metadata.") for p in restricted))):
         return denied("redaction_required")
+    if restricted:
+        # A non-display field can be sensitive. Never deliver its bytes, a
+        # replacement record masquerading as original, or a full-record flag.
+        state["record_access"] = "metadata_withheld"
+        state["record_access_reason"] = "redaction_required"
     row = {"path": path, "line": line, "kind": "memory_" + kind, "text": text,
            "event_id": eid, "evidence_id": key, "matched_query_terms": [key],
            "record_sha256": stable_json_hash(record), "event_sha256": stable_json_hash(event) if event else None,
@@ -364,11 +370,12 @@ def delivery(ids, rows, errors, reason="result_limit", partial=()):
     missing = [k for k in ids if k not in delivered]
     known = {e["id"]: e for e in errors}
     gaps = [known.get(key, {"id": key, "reason": reason}) for key in missing]
-    return {"requested_ids": ids, "delivered_ids": delivered,
+    redacted = [r["evidence_id"] for r in rows if r.get("record_access") == "metadata_withheld"]
+    return {"requested_ids": ids, "delivered_ids": delivered, "restricted_records": redacted,
             "missing_evidence": missing, "evidence_gaps": gaps,
             "not_delivered": [g["id"] for g in gaps if g["reason"] in ("result_limit", "byte_budget")],
-            "excerpt_ids": list(partial), "fallback_required": bool(missing or partial),
-            "complete": not missing and not partial}
+            "excerpt_ids": list(partial), "fallback_required": bool(missing or partial or redacted),
+            "complete": not missing and not partial and not redacted}
 
 
 
@@ -396,11 +403,16 @@ def get_evidence(project, identifier, native_exe=None, memory_zone="nearest", me
                                  historical=as_of_event is not None or as_of_utc is not None)
     if error:
         return {**delivery([key], [], [error]), "found": False, "generation": cat.generation}
+    if row.get("record_access") == "metadata_withheld":
+        observability.sources([row["event_id"]])
+        return {**delivery([key], [row], []), "generation": cat.generation, "found": True,
+                "source": row, "record_delivered": False, "reason": "redaction_required",
+                "as_of_event_count": cutoff}
     raw = generations.view(store.project_archive_path(root), exe).read(row["path"])
     if row["path"].endswith(".jsonl"):
         import io
         raw = next(b for pos, b in enumerate((v for v in io.BytesIO(raw) if v.strip()), 1)
-                   if pos == row["line"]).removesuffix(b"\\n").removesuffix(b"\\r")
+                   if pos == row["line"]).removesuffix(b"\n").removesuffix(b"\r")
     if history.loads(raw) != record or offset >= len(raw):
         raise ValueError("record_bytes_or_offset_mismatch")
     n = min(len(raw), offset + 8192)
@@ -450,6 +462,8 @@ def exact_pack(result, query, max_bytes):
             note += "; correction " + ",".join(row["corrections"][:4])
         if row.get("unicode_warning"):
             note += "; unicode warning"
+        if row.get("record_access"):
+            note += "; metadata withheld"
         if row.get("zone"):
             note += "; zone " + safe_line(row["zone"])[:64]
         prefix = "- `" + eid + "` [" + safe_line(row["kind"]) + "; " + row["temporal_status"] + (
@@ -487,7 +501,7 @@ def exact_pack(result, query, max_bytes):
             "source_receipts": [{**{k: row[k] for k in ("event_id", "evidence_id", "record_sha256", "temporal_status",
                                                    "why_selected", "path", "line", "authority")},
                                  **{k: row[k] for k in ("corrections", "superseded_by", "supersedes", "zone",
-                                                       "unicode_warning", "trust_at_cutoff") if row.get(k)}} for row in delivered],
+                                                       "unicode_warning", "trust_at_cutoff", "record_access") if row.get(k)}} for row in delivered],
             "context_pack_hash": stable_json_hash({"generation": result["generation"], "query": query, "text": text})}
 
 
