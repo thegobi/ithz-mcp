@@ -1,10 +1,10 @@
-# MCP39 reliability candidate
+# MCP39 reliability alpha
 
 Version `0.1.0a22` is an opt-in alpha. Use a disposable project and the matching separately distributed `mcp39.3` codec. Neither an archive nor an MCP tool description grants execution rights.
 
 ## Installation and first checks
 
-Use a fresh Python 3.12 environment. The import baseline is Python 3.10 or later. Compare the wheel and codec SHA-256 with a manifest obtained through a trusted channel. Pin deployment dependencies by hash. Keep the prior environment and configuration intact.
+For a public installation follow the README. The offline example assumes a locally prepared, hash-pinned wheelhouse. Use a fresh Python 3.12 environment. The import baseline is Python 3.10 or later. Compare the wheel and codec SHA-256 with a manifest obtained through a trusted channel. Pin deployment dependencies by hash. Keep the prior environment and configuration intact.
 
 ```powershell
 python -m venv .venv-a22
@@ -46,4 +46,4 @@ The independent witness is separate from task admission. Export an unsigned prop
 
 There is no background migration. Read an old archive in place only with immutable input protection and a compatible codec. The first authorized update adds v1 history and inventory commitments. Never point an older writer at this updated copy. Preserve the exact old generation, access controls, hashes, receipt journal and pinned control state. Stop clients before swapping configurations. Verify both profiles and the host freeze on a restored copy. Roll back the client selection atomically, retaining any new generation for reviewed reconciliation. Never discard newer confirmed operations or lower a trusted epoch.
 
-Optional `ITHZ_METRICS_DIR` must be a pre-created operator-controlled directory outside the project. Records use opaque IDs, timings, sizes and bounded source references. Missing usage stays unknown. Do not infer model billing from bytes. Treat memory text as untrusted evidence. Isolate the process, its settings and local writers. This release offers no global host stop, external custody, power-loss certification, cross-kernel locking or public-release approval.
+Optional `ITHZ_METRICS_DIR` must be a pre-created operator-controlled directory outside the project. Records use opaque IDs, timings, sizes and bounded source references. Missing usage stays unknown. Do not infer model billing from bytes. Treat memory text as untrusted evidence. Isolate the process, its settings and local writers. This release offers no global host stop, external custody, power-loss certification, cross-kernel locking.

@@ -86,15 +86,27 @@ def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--project", type=Path, required=True)
     parser.add_argument("--service", action="store_true", help="Only under a separately managed identity.")
+    parser.add_argument("--managed", action="store_true", help="Require a Linux service with external custody.")
     args = parser.parse_args()
+    if args.managed:
+        from .managed import custody
+        args.service = True
     project = args.project.resolve(strict=True)
     if not project.is_dir():
         parser.error("project directory required")
+    if args.managed:
+        control._redact(custody, project)
     if args.service:
         with control.locked(project) as h:
             basic.ready(h)
     for line in rpc.frames(sys.stdin):
-        result = rpc.handle_line(line, handle, project, args.service)
+        if args.managed:
+            control._redact(custody, project)
+        token = control._managed_grants.set(args.managed)
+        try:
+            result = rpc.handle_line(line, handle, project, args.service)
+        finally:
+            control._managed_grants.reset(token)
         if result is not None:
             rpc.write(sys.stdout, result)
 

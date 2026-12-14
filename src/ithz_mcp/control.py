@@ -233,9 +233,15 @@ def challenge(session, action, scope, subject):
             "request_sha256": stable_json_hash(history.strict_value(subject))}
 
 
+_managed_grants = contextvars.ContextVar("managed_grants", default=False)
+
+
 def _grant(session, required):
     filename = stable_json_hash(required) + ".json"
     path = Path(session.profile["authority_dir"]) / "grants" / filename
+    if _managed_grants.get():
+        from .managed import _operator_path
+        _operator_path(path)
     return policies.read_file(path)
 
 

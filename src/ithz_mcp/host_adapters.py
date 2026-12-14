@@ -20,7 +20,12 @@ class Standard:
         return json.dumps({"mcpServers": {"ithz_basic": self.connection(python, project)}}, indent=2)
 
     def launch(self, project, ticket, enqueue):
+        """Queue admission only. Do not follow with consume on this revision."""
         return basic.dispatch_once(project, ticket, enqueue)
+
+    def consume(self, project, ticket, payload, handlers):
+        from .managed import admit_local
+        return admit_local(project, ticket, payload, handlers)
 
     def deny(self):
         return {"hookSpecificOutput": {"hookEventName": self.hook, "permissionDecision": "deny",

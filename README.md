@@ -1,14 +1,28 @@
-## 0.1.0a22 · build 5 · approval draft
+# ITHZ MCP39 · 0.1.0a22 · build 6
 
-Optional [BASIC AUTONOMY](docs/BASIC_AUTONOMY.md) service, portable stdio configuration,
-checkpoint recovery and explicit reconciliation of uncertain effects. The memory profile
-does not start autonomous work. Canonical hash encoding now takes a strict UTF-8 fast
-path with a compatibility fallback. Pin the full build ID and wheel digest, since
-build 4 uses the same package version and filename. No silent archive migration.
+Local memory for MCP clients. This alpha targets evaluation and controlled pilots.
+The memory profile never launches agents. Native archives require the separate
+mcp39.3 codec from the [release assets](https://github.com/thegobi/ithz-mcp/releases/tag/v0.1.0a22).
+Use a new environment and verify package and codec against SHA256SUMS.txt.
+Keep the prior environment and an immutable backup. Do not mix writers.
 
-# ITHZ MCP39 • 0.1.0a22
+    python -m pip install --no-cache-dir ithz-mcp==0.1.0a22
+    ithz-mcp version
 
-Read the [release and operator guide](docs/MCP39.md) before installation. This candidate uses local single-generation storage, explicit operation receipts and scoped admission. Older instructions below are background only. New authorized work requires a fresh host decision. Do not mix writers.
+Use a Windows x64 or Linux x64 codec. Set ITHZ_NATIVE_EXE to its absolute verified
+path. On Linux set owner execute permission. No native macOS binary is included.
+
+## Changes in MCP39
+
+* Single-generation reads, same-volume replacement, cross-process exclusion and operation receipts.
+* Strict UTF-8 framing, explicit evidence identifiers and incomplete result indicators.
+* Portable checkpoints. An optional Linux consumer checks operator custody and signed
+  single-use grants at execution. STOP applies to controlled entry points.
+* Short-lived Codex connections verify receipts after uncertain delivery. Long-lived connections
+  may stall. Unknown external outcomes require reconciliation.
+* No activation of autonomous work, automatic archive migration or global host stop.
+
+[Installation and rollback](https://github.com/thegobi/ithz-mcp/blob/v0.1.0a22/docs/MCP39.md) · [BASIC guide](https://github.com/thegobi/ithz-mcp/blob/v0.1.0a22/docs/BASIC_AUTONOMY.md)
 
 ## Background
 

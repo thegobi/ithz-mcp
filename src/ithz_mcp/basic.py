@@ -177,6 +177,10 @@ def dispatch_once(project, subject, enqueue):
     enqueue receives only validated data. It must not wait for a remote result.
     A receipt proves acceptance by the queue, not completion of downstream work.
     """
+    return _dispatch_once(project, subject, enqueue, None)
+
+
+def _dispatch_once(project, subject, enqueue, guard):
     subject = copy.deepcopy(subject)
     policies.require_fields(subject, {"task_id", "scope", "revision", "expected_head", "route",
                                       "effect_id", "payload_sha256", "checkpoint_sha256"})
@@ -192,6 +196,9 @@ def dispatch_once(project, subject, enqueue):
         h.authorize("task", scope, subject["expected_head"])
         db = h.db
         binding = digest({"actor": h.actor, "subject": subject})
+        if guard is not None:
+            # A local completion and a queue admission cannot share a receipt.
+            binding = digest({"local_completion_v1": binding})
         previous = db.execute("SELECT binding,outcome,proof FROM basic_effects WHERE id=?", (effect,)).fetchone()
         if previous:
             require(previous[0] == binding, "effect_identity_conflict")
@@ -205,8 +212,11 @@ def dispatch_once(project, subject, enqueue):
         _clear(db, task)
         require(not db.execute("SELECT id FROM basic_effects WHERE task=? AND rev=?", (task, len(rows))).fetchone(),
                 "revision_already_dispatched")
+        if guard is not None:
+            guard(h)
         db.execute("BEGIN IMMEDIATE")
-        c._redact(c._spend, h, action, scope, subject)
+        grant_subject = subject if guard is None else {"local_completion_v1": subject}
+        c._redact(c._spend, h, action, scope, grant_subject)
         db.execute("INSERT INTO basic_effects VALUES(?,?,?,?,?,?,?,?,?,?)",
                    (effect, task, len(rows), h.actor, scope, h.head, binding, "UNKNOWN", None, c.utc_now().isoformat()))
         _audit(h, effect, "UNKNOWN", None)

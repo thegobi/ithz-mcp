@@ -1,4 +1,4 @@
-# MCP39 build 5 · BASIC AUTONOMY
+# MCP39 build 6 · BASIC AUTONOMY
 
 Portable companion for the existing admission service. The default profile can report
 status only. It never schedules a job or releases a stop. A fresh protected service
@@ -64,3 +64,42 @@ decision bound to the exact effect, scope and head. This operation cannot launch
 Use a replacement task before revision 4092 and retain the prior receipts. Reinstall
 the previous runtime as a pair on rollback. Keep its tasks disconnected from any
 new service ledger. Never roll back the authority floor.
+
+## Managed execution in build 6
+
+Use a dedicated Linux service UID with a trusted launcher, fixed actor, project,
+runtime and clean environment. Keep the profile, public keys, epoch documents,
+grants and every parent under root ownership without group or other write access.
+State must be service-owned 0700 with root-controlled parents. Initialize at
+genesis STOP. Use NoNewPrivileges=yes, no capabilities, no root groups, no
+agent access to the service account. Protect project and runtime paths from
+replacement. Use out-of-band signers. Bind each authenticated caller to a fixed
+operator profile. Never forward a user-selected environment, executable or profile.
+Identity provisioning and independent signers must be verified outside the server.
+This mode requires Linux and local storage. A Windows administrator controlling
+WSL is outside its boundary. Never enable the cooperative --service in an agent account.
+
+    python -IB -m ithz_mcp.basic_stdio --managed --project /srv/project
+
+For start, delegate, continue, restart, timer, message and handoff, the last
+trusted consumer calls adapter.consume(project, ticket, payload_bytes, handlers).
+Use the SHA-256 of exact bytes and a dedicated grant whose subject is
+`{"local_completion_v1": ticket}`. A fixed handler must complete a short local
+action inside the STOP lock before returning. No network waits, deferred execution
+or subprocess launches inside this callback. Uncertain effects require reconciliation.
+Queue admission via adapter.launch and local completion via adapter.consume are
+mutually exclusive for a revision. Deferred work needs a fresh checkpoint revision
+and grant at consumption. External workers and timers require their own integration.
+STOP blocks new admissions after lock acquisition. It cannot revoke completed effects
+or kill unrelated processes. Drain work before a supervisor acknowledgement.
+
+## Codex transport
+
+Use ithz_mcp.codex_channel.one_call with a trusted absolute executable, dedicated
+CODEX_HOME and preconfigured ithz_basic stdio server. Each request uses a new
+ephemeral app-server thread without a model turn. Pass the callable, original
+actor, request and context to confirmed_transition. After transport loss a fresh
+checkpoint read can verify actor, request digest, context, owner, epoch and revision.
+Missing or divergent results remain unconfirmed. No mutation is automatically
+resent. The deadline bounds caller wait. Child termination is best effort.
+Supervise process lifetime separately.
