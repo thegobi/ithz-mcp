@@ -220,6 +220,1026 @@
       "ccg_verify_case"
     ]
   },
+  "profile_overrides": {
+    "native-archive-read-only": {
+      "ithz_search_context": {
+        "name": "ithz_search_context",
+        "description": "Search the deterministic sidecar context index.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "project": {
+              "type": "string",
+              "description": "Project root path. Defaults to server project."
+            },
+            "memory_zone": {
+              "type": "string",
+              "enum": [
+                "nearest",
+                "current",
+                "parent"
+              ],
+              "description": "Native archive zone discovery. Defaults to nearest project.ithz."
+            },
+            "memory_zone_path": {
+              "type": "string",
+              "description": "Explicit project directory or project.ithz path for parent/sibling/manual zone access."
+            },
+            "query": {
+              "type": "string",
+              "description": "Deterministic query string."
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50
+            },
+            "as_of_event": {
+              "type": "string",
+              "pattern": "^evt_[0-9]{6,12}$"
+            },
+            "as_of_utc": {
+              "type": "string",
+              "maxLength": 32,
+              "description": "Receipt timestamp in RFC 3339 with explicit offset. Historical authority is not inferred."
+            },
+            "page_cursor": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}:[0-9]{1,9}$",
+              "description": "Continuation of this read in the identical generation."
+            }
+          },
+          "required": [
+            "query"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "readOnlyHint": true,
+          "openWorldHint": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "required": [
+            "_ithz"
+          ],
+          "properties": {
+            "_ithz": {
+              "type": "object",
+              "properties": {
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "complete",
+                    "empty",
+                    "partial",
+                    "truncated",
+                    "error",
+                    "invalid_source",
+                    "stale"
+                  ]
+                },
+                "complete": {
+                  "type": "boolean"
+                },
+                "count": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "total": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "offset": {
+                  "type": "integer"
+                },
+                "next_cursor": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "truncated": {
+                  "type": "boolean"
+                },
+                "generation": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "source": {
+                  "type": "string"
+                },
+                "validity": {
+                  "type": "string"
+                },
+                "request_id": {
+                  "type": "string"
+                },
+                "operation_id_hash": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "tool": {
+                  "const": "ithz_search_context"
+                }
+              },
+              "required": [
+                "status",
+                "complete",
+                "count",
+                "total",
+                "offset",
+                "next_cursor",
+                "truncated",
+                "generation",
+                "source",
+                "validity",
+                "request_id",
+                "operation_id_hash",
+                "tool"
+              ]
+            },
+            "value": {
+              "type": "array"
+            }
+          },
+          "if": {
+            "properties": {
+              "_ithz": {
+                "properties": {
+                  "complete": {
+                    "const": true
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "value"
+            ]
+          }
+        }
+      },
+      "ithz_get_context_pack": {
+        "name": "ithz_get_context_pack",
+        "description": "Build a deterministic context pack from the sidecar index.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "project": {
+              "type": "string",
+              "description": "Project root path. Defaults to server project."
+            },
+            "memory_zone": {
+              "type": "string",
+              "enum": [
+                "nearest",
+                "current",
+                "parent"
+              ],
+              "description": "Native archive zone discovery. Defaults to nearest project.ithz."
+            },
+            "memory_zone_path": {
+              "type": "string",
+              "description": "Explicit project directory or project.ithz path for parent/sibling/manual zone access."
+            },
+            "query": {
+              "type": "string",
+              "description": "Deterministic query string."
+            },
+            "max_bytes": {
+              "type": "integer",
+              "minimum": 1000,
+              "maximum": 1048576,
+              "description": "Budget request in bytes. Effective ceiling 12000, reported in delivery."
+            },
+            "as_of_event": {
+              "type": "string",
+              "pattern": "^evt_[0-9]{6,12}$"
+            },
+            "as_of_utc": {
+              "type": "string",
+              "maxLength": 32,
+              "description": "Receipt timestamp in RFC 3339 with explicit offset. Historical authority is not inferred."
+            }
+          },
+          "required": [
+            "query"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "readOnlyHint": true,
+          "openWorldHint": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "required": [
+            "_ithz"
+          ],
+          "properties": {
+            "_ithz": {
+              "type": "object",
+              "properties": {
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "complete",
+                    "empty",
+                    "partial",
+                    "truncated",
+                    "error",
+                    "invalid_source",
+                    "stale"
+                  ]
+                },
+                "complete": {
+                  "type": "boolean"
+                },
+                "count": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "total": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "offset": {
+                  "type": "integer"
+                },
+                "next_cursor": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "truncated": {
+                  "type": "boolean"
+                },
+                "generation": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "source": {
+                  "type": "string"
+                },
+                "validity": {
+                  "type": "string"
+                },
+                "request_id": {
+                  "type": "string"
+                },
+                "operation_id_hash": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "tool": {
+                  "const": "ithz_get_context_pack"
+                }
+              },
+              "required": [
+                "status",
+                "complete",
+                "count",
+                "total",
+                "offset",
+                "next_cursor",
+                "truncated",
+                "generation",
+                "source",
+                "validity",
+                "request_id",
+                "operation_id_hash",
+                "tool"
+              ]
+            },
+            "text": {
+              "type": "string"
+            },
+            "bytes": {
+              "type": "integer"
+            }
+          },
+          "if": {
+            "properties": {
+              "_ithz": {
+                "properties": {
+                  "complete": {
+                    "const": true
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "text",
+              "bytes"
+            ]
+          }
+        }
+      },
+      "ithz_focus_context_pack": {
+        "name": "ithz_focus_context_pack",
+        "description": "Build a smaller deterministic working set from the normal context pack. It preserves guardrails and expands its byte budget when evidence coverage is insufficient.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "project": {
+              "type": "string",
+              "description": "Project root path. Defaults to server project."
+            },
+            "memory_zone": {
+              "type": "string",
+              "enum": [
+                "nearest",
+                "current",
+                "parent"
+              ],
+              "description": "Native archive zone discovery. Defaults to nearest project.ithz."
+            },
+            "memory_zone_path": {
+              "type": "string",
+              "description": "Explicit project directory or project.ithz path for parent/sibling/manual zone access."
+            },
+            "query": {
+              "type": "string",
+              "description": "Deterministic query string."
+            },
+            "target_bytes": {
+              "type": "integer",
+              "minimum": 1000,
+              "maximum": 1048576,
+              "description": "Budget request in bytes. Effective ceiling 12000, reported in delivery."
+            },
+            "max_bytes": {
+              "type": "integer",
+              "minimum": 1000,
+              "maximum": 1048576,
+              "description": "Budget request in bytes. Effective ceiling 12000, reported in delivery."
+            },
+            "as_of_event": {
+              "type": "string",
+              "pattern": "^evt_[0-9]{6,12}$"
+            },
+            "as_of_utc": {
+              "type": "string",
+              "maxLength": 32,
+              "description": "Receipt timestamp in RFC 3339 with explicit offset. Historical authority is not inferred."
+            }
+          },
+          "required": [
+            "query"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "readOnlyHint": true,
+          "openWorldHint": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "required": [
+            "_ithz"
+          ],
+          "properties": {
+            "_ithz": {
+              "type": "object",
+              "properties": {
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "complete",
+                    "empty",
+                    "partial",
+                    "truncated",
+                    "error",
+                    "invalid_source",
+                    "stale"
+                  ]
+                },
+                "complete": {
+                  "type": "boolean"
+                },
+                "count": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "total": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "offset": {
+                  "type": "integer"
+                },
+                "next_cursor": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "truncated": {
+                  "type": "boolean"
+                },
+                "generation": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "source": {
+                  "type": "string"
+                },
+                "validity": {
+                  "type": "string"
+                },
+                "request_id": {
+                  "type": "string"
+                },
+                "operation_id_hash": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "tool": {
+                  "const": "ithz_focus_context_pack"
+                }
+              },
+              "required": [
+                "status",
+                "complete",
+                "count",
+                "total",
+                "offset",
+                "next_cursor",
+                "truncated",
+                "generation",
+                "source",
+                "validity",
+                "request_id",
+                "operation_id_hash",
+                "tool"
+              ]
+            },
+            "text": {
+              "type": "string"
+            },
+            "bytes": {
+              "type": "integer"
+            }
+          },
+          "if": {
+            "properties": {
+              "_ithz": {
+                "properties": {
+                  "complete": {
+                    "const": true
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "text",
+              "bytes"
+            ]
+          }
+        }
+      }
+    },
+    "native-archive-write-enabled": {
+      "ithz_search_context": {
+        "name": "ithz_search_context",
+        "description": "Search the deterministic sidecar context index.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "project": {
+              "type": "string",
+              "description": "Project root path. Defaults to server project."
+            },
+            "memory_zone": {
+              "type": "string",
+              "enum": [
+                "nearest",
+                "current",
+                "parent"
+              ],
+              "description": "Native archive zone discovery. Defaults to nearest project.ithz."
+            },
+            "memory_zone_path": {
+              "type": "string",
+              "description": "Explicit project directory or project.ithz path for parent/sibling/manual zone access."
+            },
+            "query": {
+              "type": "string",
+              "description": "Deterministic query string."
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50
+            },
+            "as_of_event": {
+              "type": "string",
+              "pattern": "^evt_[0-9]{6,12}$"
+            },
+            "as_of_utc": {
+              "type": "string",
+              "maxLength": 32,
+              "description": "Receipt timestamp in RFC 3339 with explicit offset. Historical authority is not inferred."
+            },
+            "page_cursor": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}:[0-9]{1,9}$",
+              "description": "Continuation of this read in the identical generation."
+            }
+          },
+          "required": [
+            "query"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "readOnlyHint": true,
+          "openWorldHint": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "required": [
+            "_ithz"
+          ],
+          "properties": {
+            "_ithz": {
+              "type": "object",
+              "properties": {
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "complete",
+                    "empty",
+                    "partial",
+                    "truncated",
+                    "error",
+                    "invalid_source",
+                    "stale"
+                  ]
+                },
+                "complete": {
+                  "type": "boolean"
+                },
+                "count": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "total": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "offset": {
+                  "type": "integer"
+                },
+                "next_cursor": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "truncated": {
+                  "type": "boolean"
+                },
+                "generation": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "source": {
+                  "type": "string"
+                },
+                "validity": {
+                  "type": "string"
+                },
+                "request_id": {
+                  "type": "string"
+                },
+                "operation_id_hash": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "tool": {
+                  "const": "ithz_search_context"
+                }
+              },
+              "required": [
+                "status",
+                "complete",
+                "count",
+                "total",
+                "offset",
+                "next_cursor",
+                "truncated",
+                "generation",
+                "source",
+                "validity",
+                "request_id",
+                "operation_id_hash",
+                "tool"
+              ]
+            },
+            "value": {
+              "type": "array"
+            }
+          },
+          "if": {
+            "properties": {
+              "_ithz": {
+                "properties": {
+                  "complete": {
+                    "const": true
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "value"
+            ]
+          }
+        }
+      },
+      "ithz_get_context_pack": {
+        "name": "ithz_get_context_pack",
+        "description": "Build a deterministic context pack from the sidecar index.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "project": {
+              "type": "string",
+              "description": "Project root path. Defaults to server project."
+            },
+            "memory_zone": {
+              "type": "string",
+              "enum": [
+                "nearest",
+                "current",
+                "parent"
+              ],
+              "description": "Native archive zone discovery. Defaults to nearest project.ithz."
+            },
+            "memory_zone_path": {
+              "type": "string",
+              "description": "Explicit project directory or project.ithz path for parent/sibling/manual zone access."
+            },
+            "query": {
+              "type": "string",
+              "description": "Deterministic query string."
+            },
+            "max_bytes": {
+              "type": "integer",
+              "minimum": 1000,
+              "maximum": 1048576,
+              "description": "Budget request in bytes. Effective ceiling 12000, reported in delivery."
+            },
+            "as_of_event": {
+              "type": "string",
+              "pattern": "^evt_[0-9]{6,12}$"
+            },
+            "as_of_utc": {
+              "type": "string",
+              "maxLength": 32,
+              "description": "Receipt timestamp in RFC 3339 with explicit offset. Historical authority is not inferred."
+            }
+          },
+          "required": [
+            "query"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "readOnlyHint": true,
+          "openWorldHint": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "required": [
+            "_ithz"
+          ],
+          "properties": {
+            "_ithz": {
+              "type": "object",
+              "properties": {
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "complete",
+                    "empty",
+                    "partial",
+                    "truncated",
+                    "error",
+                    "invalid_source",
+                    "stale"
+                  ]
+                },
+                "complete": {
+                  "type": "boolean"
+                },
+                "count": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "total": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "offset": {
+                  "type": "integer"
+                },
+                "next_cursor": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "truncated": {
+                  "type": "boolean"
+                },
+                "generation": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "source": {
+                  "type": "string"
+                },
+                "validity": {
+                  "type": "string"
+                },
+                "request_id": {
+                  "type": "string"
+                },
+                "operation_id_hash": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "tool": {
+                  "const": "ithz_get_context_pack"
+                }
+              },
+              "required": [
+                "status",
+                "complete",
+                "count",
+                "total",
+                "offset",
+                "next_cursor",
+                "truncated",
+                "generation",
+                "source",
+                "validity",
+                "request_id",
+                "operation_id_hash",
+                "tool"
+              ]
+            },
+            "text": {
+              "type": "string"
+            },
+            "bytes": {
+              "type": "integer"
+            }
+          },
+          "if": {
+            "properties": {
+              "_ithz": {
+                "properties": {
+                  "complete": {
+                    "const": true
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "text",
+              "bytes"
+            ]
+          }
+        }
+      },
+      "ithz_focus_context_pack": {
+        "name": "ithz_focus_context_pack",
+        "description": "Build a smaller deterministic working set from the normal context pack. It preserves guardrails and expands its byte budget when evidence coverage is insufficient.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "project": {
+              "type": "string",
+              "description": "Project root path. Defaults to server project."
+            },
+            "memory_zone": {
+              "type": "string",
+              "enum": [
+                "nearest",
+                "current",
+                "parent"
+              ],
+              "description": "Native archive zone discovery. Defaults to nearest project.ithz."
+            },
+            "memory_zone_path": {
+              "type": "string",
+              "description": "Explicit project directory or project.ithz path for parent/sibling/manual zone access."
+            },
+            "query": {
+              "type": "string",
+              "description": "Deterministic query string."
+            },
+            "target_bytes": {
+              "type": "integer",
+              "minimum": 1000,
+              "maximum": 1048576,
+              "description": "Budget request in bytes. Effective ceiling 12000, reported in delivery."
+            },
+            "max_bytes": {
+              "type": "integer",
+              "minimum": 1000,
+              "maximum": 1048576,
+              "description": "Budget request in bytes. Effective ceiling 12000, reported in delivery."
+            },
+            "as_of_event": {
+              "type": "string",
+              "pattern": "^evt_[0-9]{6,12}$"
+            },
+            "as_of_utc": {
+              "type": "string",
+              "maxLength": 32,
+              "description": "Receipt timestamp in RFC 3339 with explicit offset. Historical authority is not inferred."
+            }
+          },
+          "required": [
+            "query"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "readOnlyHint": true,
+          "openWorldHint": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "required": [
+            "_ithz"
+          ],
+          "properties": {
+            "_ithz": {
+              "type": "object",
+              "properties": {
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "complete",
+                    "empty",
+                    "partial",
+                    "truncated",
+                    "error",
+                    "invalid_source",
+                    "stale"
+                  ]
+                },
+                "complete": {
+                  "type": "boolean"
+                },
+                "count": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "total": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "offset": {
+                  "type": "integer"
+                },
+                "next_cursor": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "truncated": {
+                  "type": "boolean"
+                },
+                "generation": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "source": {
+                  "type": "string"
+                },
+                "validity": {
+                  "type": "string"
+                },
+                "request_id": {
+                  "type": "string"
+                },
+                "operation_id_hash": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "tool": {
+                  "const": "ithz_focus_context_pack"
+                }
+              },
+              "required": [
+                "status",
+                "complete",
+                "count",
+                "total",
+                "offset",
+                "next_cursor",
+                "truncated",
+                "generation",
+                "source",
+                "validity",
+                "request_id",
+                "operation_id_hash",
+                "tool"
+              ]
+            },
+            "text": {
+              "type": "string"
+            },
+            "bytes": {
+              "type": "integer"
+            }
+          },
+          "if": {
+            "properties": {
+              "_ithz": {
+                "properties": {
+                  "complete": {
+                    "const": true
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "text",
+              "bytes"
+            ]
+          }
+        }
+      }
+    }
+  },
   "methods": {
     "ccg_check_pr_review": {
       "name": "ccg_check_pr_review",
