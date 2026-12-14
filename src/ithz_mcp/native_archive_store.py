@@ -1890,9 +1890,11 @@ def _active_events(events: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], 
     source_contents = {"event:" + key: value for key, value in by_id.items()}
     policy = load_runtime_trust_policy()
     eligible = []
+    prior_ids = set()
     for original in events:
         if str(original.get("event_id", "")) in duplicate_ids:
             continue
+        prior_ids.add(str(original.get("event_id", "")))
         event = {key: value for key, value in original.items() if not key.startswith("_")}
         metadata = event.get("metadata")
         record = metadata.get("memory_record") if isinstance(metadata, dict) else None
@@ -1903,8 +1905,15 @@ def _active_events(events: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], 
                 continue
             # Recheck signatures/content/time on read. Old active labels and
             # archived gate booleans never acquire new trust automatically.
-            if record.get("verification_state") != "active":
+            if (record.get("verification_state") != "active"
+                    or any(s not in prior_ids or s == event["event_id"] for s in record["source_event_ids"])):
                 continue
+            # A revoked or expired successor cannot silently revive an old
+            # authorization. Keep its structurally valid hold on the target.
+            for target_id in event.get("supersedes") or ():
+                target_record = _event_metadata(by_id.get(target_id, {})).get("memory_record")
+                if isinstance(target_record, dict) and validate_supersession(record, target_record, target_id)["valid"]:
+                    superseded.add(target_id)
             gate = evaluate_consolidation_candidate(record, set(by_id), set(),
                 source_contents=source_contents, trust_policy=policy)
             if not gate["accepted"]:
@@ -1940,7 +1949,17 @@ def _active_events(events: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], 
                     continue
             superseded.add(target_id)
     ordered = sorted(eligible, key=_event_order)
-    active = [event for event in ordered if str(event.get("event_id", "")) not in superseded]
+    active = []
+    live_ids = set()
+    for event in ordered:
+        eid = str(event.get("event_id", ""))
+        if eid in superseded:
+            continue
+        record = event.get("_verified_memory_record")
+        if record and not set(record["source_event_ids"]) <= live_ids:
+            continue
+        active.append(event)
+        live_ids.add(eid)
     return active, superseded
 
 
@@ -2071,7 +2090,7 @@ def _ledger_record_from_event(event: dict[str, Any], record_type: str) -> dict[s
         "semantic_event_hash": event.get("semantic_event_hash", ""),
     }
     for key, value in sorted(metadata.items()):
-        if key not in {"type"}:
+        if key not in {"type", "schema", "event_id", "semantic_event_hash", "source", "tags", "git"}:
             record[key] = value
     git = event.get("git")
     if isinstance(git, dict) and git:
@@ -2374,14 +2393,13 @@ def archive_append_memory_record(
     events = _memory_events(active_root, str(exe), verified=True)
     if not evidence_archive_hash or generations.pinned_sha(path) not in (None, evidence_archive_hash):
         raise GenerationConflict("archive changed before evaluating evidence")
-    available_event_ids = {
-        str(event.get("event_id")) for event in events if isinstance(event.get("event_id"), str)
-    }
+    visible, _ = _active_events(events)
+    available_event_ids = {row["event_id"] for row in visible}
 
     from .memory_trust import admission, load_runtime_trust_policy
     # A digest mentioned by another record does not resolve an artifact.
     policy = load_runtime_trust_policy(active_root)
-    contents = {"event:" + str(event["event_id"]): event for event in events}
+    contents = {"event:" + str(event["event_id"]): event for event in events if event["event_id"] in available_event_ids}
     gate = evaluate_consolidation_candidate(normalized, available_event_ids, set(),
         source_contents=contents, trust_policy=policy)
     supersession_receipts: list[dict[str, Any]] = []

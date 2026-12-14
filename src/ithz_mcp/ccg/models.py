@@ -11,6 +11,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+from . import transport
+from .. import history
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -219,27 +222,28 @@ class CodexAppServerBackend:
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
         app_server_executable = _resolve_codex_app_server_executable(self.codex_executable)
         try:
-            proc = subprocess.Popen(
-                [
-                    app_server_executable,
-                    "app-server",
-                    "-c",
-                    f'service_tier="{self.service_tier}"',
-                    "-c",
-                    "mcp_servers={}",
-                    "--listen",
-                    "stdio://",
-                ],
-                cwd=str(chamber),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                creationflags=creationflags,
-            )
+            with transport.process_start(app_server_executable, self.effort, self.service_tier):
+                proc = subprocess.Popen(
+                    [
+                        app_server_executable,
+                        "app-server",
+                        "-c",
+                        f'service_tier="{self.service_tier}"',
+                        "-c",
+                        "mcp_servers={}",
+                        "--listen",
+                        "stdio://",
+                    ],
+                    cwd=str(chamber),
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="strict",
+                    bufsize=1,
+                    creationflags=creationflags,
+                )
         except (FileNotFoundError, OSError) as exc:
             raise BackendError(f"codex_app_server_unavailable:{exc}") from exc
 
@@ -247,20 +251,32 @@ class CodexAppServerBackend:
             proc.kill()
             raise BackendError("codex_app_server_pipe_setup_failed")
 
-        out_queue: queue.Queue[str | None] = queue.Queue()
-        stderr_lines: list[str] = []
+        out_queue: queue.Queue[str | None] = queue.Queue(maxsize=256)
+        pending_bytes = 0
 
         def read_stdout() -> None:
             assert proc.stdout is not None
-            for line in proc.stdout:
-                out_queue.put(line)
-            out_queue.put(None)
+            try:
+                while True:
+                    line = proc.stdout.readline(2_097_153)
+                    if not line or len(line) > 2_097_152:
+                        break
+                    out_queue.put(line, timeout=1)
+            except (OSError, UnicodeError, queue.Full):
+                pass
+            finally:
+                try:
+                    out_queue.put(None, timeout=1)
+                except queue.Full:
+                    pass
 
         def read_stderr() -> None:
             assert proc.stderr is not None
-            for line in proc.stderr:
-                if len(stderr_lines) < 80:
-                    stderr_lines.append(line.rstrip())
+            try:
+                while proc.stderr.read(8192):
+                    pass
+            except (UnicodeError, OSError):
+                pass
 
         threading.Thread(target=read_stdout, daemon=True).start()
         threading.Thread(target=read_stderr, daemon=True).start()
@@ -270,10 +286,12 @@ class CodexAppServerBackend:
 
         def send(message: dict[str, Any]) -> None:
             assert proc.stdin is not None
-            proc.stdin.write(dumps(message) + "\n")
-            proc.stdin.flush()
+            with transport.process_message():
+                proc.stdin.write(dumps(message) + "\n")
+                proc.stdin.flush()
 
         def next_message() -> dict[str, Any]:
+            nonlocal pending_bytes
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -282,14 +300,15 @@ class CodexAppServerBackend:
                     line = out_queue.get(timeout=min(remaining, 1.0))
                 except queue.Empty:
                     if proc.poll() is not None:
-                        detail = " | ".join(stderr_lines[-8:])
-                        raise BackendError(f"codex_app_server_exited:{proc.returncode}:{detail}")
+                        raise BackendError(f"codex_app_server_exited:{proc.returncode}")
                     continue
                 if line is None:
-                    detail = " | ".join(stderr_lines[-8:])
-                    raise BackendError(f"codex_app_server_closed:{proc.returncode}:{detail}")
+                    raise BackendError(f"codex_app_server_closed:{proc.returncode}")
+                pending_bytes += len(line.encode("utf-8"))
+                if pending_bytes > 16 << 20 or len(pending) > 4096:
+                    raise BackendError("codex_response_limit")
                 try:
-                    value = json.loads(line)
+                    value = history.loads(line)
                 except json.JSONDecodeError:
                     continue
                 if isinstance(value, dict):
@@ -322,7 +341,7 @@ class CodexAppServerBackend:
             )
             initialized = wait_for_response(1)
             if "error" in initialized:
-                raise BackendError(f"codex_initialize_failed:{initialized['error']}")
+                raise BackendError("codex_initialize_failed")
             send({"method": "initialized", "params": {}})
 
             send(
@@ -334,7 +353,7 @@ class CodexAppServerBackend:
                         "cwd": str(chamber.resolve()),
                         "approvalPolicy": "never",
                         "sandbox": "read-only",
-                        "ephemeral": False,
+                        "ephemeral": True,
                         "serviceName": "ccg-ithz-court",
                         "developerInstructions": (
                             "You are one isolated role in a constitutional review. Do not call tools, "
@@ -347,7 +366,7 @@ class CodexAppServerBackend:
             )
             thread_response = wait_for_response(2)
             if "error" in thread_response:
-                raise BackendError(f"codex_thread_start_failed:{thread_response['error']}")
+                raise BackendError("codex_thread_start_failed")
             thread = thread_response.get("result", {}).get("thread", {})
             thread_id = str(thread.get("id", ""))
             if not thread_id:
@@ -371,7 +390,7 @@ class CodexAppServerBackend:
             )
             turn_response = wait_for_response(3)
             if "error" in turn_response:
-                raise BackendError(f"codex_turn_start_failed:{turn_response['error']}")
+                raise BackendError("codex_turn_start_failed")
             turn_id = str(turn_response.get("result", {}).get("turn", {}).get("id", ""))
 
             final_messages: list[str] = []
@@ -526,10 +545,10 @@ class GrokBackend:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
-                body = json.loads(response.read().decode("utf-8"))
+            with transport.post(request, timeout=self.timeout_seconds) as response:
+                body = history.loads(response.read())
         except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, json.JSONDecodeError) as exc:
-            raise BackendError(f"grok_request_failed:{type(exc).__name__}:{exc}") from exc
+            raise BackendError(f"grok_request_failed:{type(exc).__name__}") from exc
         try:
             content = body["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as exc:
@@ -606,7 +625,7 @@ class GeminiBackend:
             method="POST",
         )
         try:
-            response = urllib.request.urlopen(request, timeout=self.timeout_seconds)
+            response = transport.post(request, timeout=self.timeout_seconds)
         except urllib.error.HTTPError as exc:
             diagnostic = {"category": "http_error", "http_status": exc.code}
             try:
@@ -622,7 +641,7 @@ class GeminiBackend:
             raise BackendError("gemini_request_failed", diagnostic={"category": "ambiguous_transport"}) from exc
         try:
             with response as response:
-                body = json.loads(response.read().decode("utf-8"))
+                body = history.loads(response.read())
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, UnicodeError) as exc:
             raise BackendError("gemini_response_failed", diagnostic={"category": "response_invalid"}) from exc
         try:

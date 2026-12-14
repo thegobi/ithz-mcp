@@ -222,7 +222,7 @@ def command_mcp_server(args: argparse.Namespace) -> int:
 def command_ccg_mcp_server(args: argparse.Namespace) -> int:
     from .ccg.mcp_server import serve_stdio as serve_ccg_stdio
 
-    serve_ccg_stdio(require_project(args.project), sys.stdin, sys.stdout)
+    serve_ccg_stdio(require_project(args.project), sys.stdin, sys.stdout, read_only=args.mode == "read-only")
     return 0
 
 
@@ -1180,6 +1180,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("ccg-mcp-server")
     p.add_argument("--project", default=".")
+    p.add_argument("--mode", choices=("read-only", "write-enabled"), default="write-enabled")
     p.set_defaults(func=command_ccg_mcp_server)
 
     p = sub.add_parser("ccg-settings")

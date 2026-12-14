@@ -35,6 +35,47 @@ class Controls(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
+    def test_operator_publication_interruption_and_anchor(self):
+        from ithz_mcp import epoch_operator as op
+        previous = c.capture(self.root)
+        stop = self.host.advance("STOP")
+        expected = self.host.head
+        self.host.chain.pop()
+        self.host.flush()
+        args = {"previous": previous, "expected": expected}
+        replace = op._replace
+
+        def interrupt(path, data):
+            if path.name == "pin.json":
+                raise OSError("injected crash")
+            replace(path, data)
+
+        with patch.object(op, "_replace", side_effect=interrupt):
+            self.assertRaises(OSError, op.publish_signed_epoch, self.root, stop, **args)
+        self.assertEqual(c.status(self.root)["state"], "UNAVAILABLE")
+        self.assertRaises(c.Denied, c.capture, self.root)
+        self.assertTrue(op.publish_signed_epoch(self.root, stop, **args)["service_confirmation_required"])
+        self.assertTrue(op.publish_signed_epoch(self.root, stop, **args)["service_confirmation_required"])
+        self.assertFalse(c.status(self.root)["anchored"])
+        result = op.confirm_epoch(self.root, expected=expected, state="STOP")
+        self.assertTrue(result["anchored"])
+        self.assertTrue(c.status(self.root)["anchored"])
+        self.assertFalse(result["global_stop_enforced"])
+        self.assertRaises(c.Denied, op.confirm_epoch, self.root, expected=previous, state="ACTIVE")
+        self.host.flush()
+        self.assertEqual(c.status(self.root)["state"], "UNAVAILABLE")
+        self.assertRaises(c.Denied, c.capture, self.root)
+
+    def test_session_rechecks_uncoordinated_rotation(self):
+        self.host.advance("STOP")
+        item = self.host.chain.pop()
+        self.host.flush()
+        with c.locked(self.root) as session:
+            session.authorize("archive", "project")
+            self.host.chain.append(item)
+            self.host.flush()
+            self.assertRaises(c.Denied, session.authorize, "archive", "project")
+
     def test_strict_pin_role_and_floor(self):
         self.assertEqual(c.status(self.root)["state"], "ACTIVE")
         self.assertFalse(c.status(self.root)["custody_verified"])
@@ -239,3 +280,37 @@ class Controls(unittest.TestCase):
         with closing(sqlite3.connect(self.host.state / "admission.sqlite")) as db, db:
             db.execute("DELETE FROM transitions WHERE rev=4")
         self.assertRaises(c.Denied, t.status, self.root, "job-1", "work")
+
+
+    def test_stop_does_not_invent_delivery_or_ack(self):
+        with self.host.actor("assigner"):
+            self.transition(self.params(0, "create"))
+            self.host.advance("STOP")
+            self.transition(self.params(1, "stop_checkpoint"))
+            self.host.advance("STOP")
+            self.transition(self.params(2, "stop_ack"))
+            self.host.advance("ACTIVE")
+            self.assertEqual(self.transition(self.params(3, "resume"))["state"], "created")
+        self.assertRaises(c.Denied, self.transition, self.params(4, "reserve"))
+        self.assertRaises(c.Denied, self.transition, self.params(4, "start"))
+        with self.host.actor("assigner"):
+            self.transition(self.params(4, "deliver"))
+        self.transition(self.params(5, "escalate"))
+        self.host.advance("ACTIVE")
+        self.assertEqual(self.transition(self.params(6, "resume"))["state"], "delivered")
+        self.assertRaises(c.Denied, self.transition, self.params(7, "reserve"))
+
+    def test_completed_work_resumes_only_for_review(self):
+        self.work()
+        self.transition(self.params(5, "complete", evidence_sha256=B))
+        self.host.advance("STOP")
+        self.transition(self.params(6, "stop_checkpoint"))
+        self.transition(self.params(7, "stop_ack"))
+        self.host.advance("ACTIVE")
+        receipt = self.transition(self.params(8, "resume"))
+        self.assertEqual((receipt["state"], receipt["result_sha256"]), ("completed", B))
+        self.assertRaises(c.Denied, self.transition, self.params(9, "reserve"))
+        with self.host.actor("verifier"):
+            req = self.params(9, "approve", acceptance="technical", evidence_sha256=B)
+            self.host.issue("review", req, "work")
+            self.assertEqual(self.transition(req)["state"], "approved")

@@ -102,6 +102,7 @@ class Host:
 def permit_existing_workflow_tests(case):
     """Supply the new external prerequisite. All original assertions still execute."""
     host = Host(Path(case.temp.name) / "external-test-host", case.root)
+    case.test_host = host
     actor = host.actor("worker")
     actor.start()
     case.addCleanup(actor.stop)

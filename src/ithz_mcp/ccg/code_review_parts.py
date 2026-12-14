@@ -5,6 +5,9 @@ reviews, are immutable; only a transport failure with no response is retryable.
 """
 from __future__ import annotations
 
+from .. import control
+from ..boundaries import checked_path
+
 import hashlib
 import ast
 import json
@@ -358,7 +361,7 @@ def receipt_findings(receipt: dict[str, Any]) -> list[Any]:
 
 def gate_parts(project: Path, packet: dict[str, Any]) -> dict[str, Any]:
     planned = plan(packet)
-    directory = directory_for(project, planned)
+    directory = checked_path(directory_for(project.resolve(), planned), project.resolve())
     errors, findings, reports = [], [], []
     expected_names = {f"part-{part['index']:04d}.json" for part in planned["parts"]} | {"integration.json", "manifest.json"}
     expected_names |= {name.replace(".json", ".failure.json") for name in list(expected_names) if name != "manifest.json"}
@@ -406,9 +409,10 @@ def gate_parts(project: Path, packet: dict[str, Any]) -> dict[str, Any]:
             "enforcement": "local_workflow_only_not_remote_pr_broker"}
 
 
+@control.protect("ccg")
 def run_parts(project: Path, packet: dict[str, Any], snapshot: Callable[[], dict[str, Any]], *, backend: Any = None) -> dict[str, Any]:
     planned = plan(packet)
-    directory = directory_for(project, planned)
+    directory = checked_path(directory_for(project.resolve(), planned), project.resolve())
     directory.mkdir(parents=True, exist_ok=True)
     lock = directory / "review.lock"
     try:
@@ -446,6 +450,7 @@ def run_parts(project: Path, packet: dict[str, Any], snapshot: Callable[[], dict
         authorization = recovery.chain(directory, packet, planned)
         requests = [(f"part-{part['index']:04d}.json", part) for part in planned["parts"]]
         for index in range(len(requests) + 1):
+            control.capture(project, "ccg")
             if not unchanged():
                 return {"ready_for_pr": False, "errors": ["git_changed_during_review"], "model_runs": runs}
             name, request = requests[index] if index < len(requests) else ("integration.json", integration_request(packet, planned, reports))
@@ -489,8 +494,13 @@ def run_parts(project: Path, packet: dict[str, Any], snapshot: Callable[[], dict
                         handle.flush()
                         os.fsync(handle.fileno())
                 try:
-                    role = backend.run("code_reviewer_integration" if index == len(requests) else "code_reviewer_part", prompt, result_schema(), cr.digest(request), directory)
+                    from .transport import invoke
+                    role = invoke(project, backend, "code_reviewer_integration" if index == len(requests) else "code_reviewer_part",
+                                  prompt, result_schema(), cr.digest(request), directory,
+                                  recovery=authorization["receipt_hash"] if recovering else None)
                     runs += 1
+                except control.Denied:
+                    raise
                 except Exception as exc:
                     diagnostic = safe_backend_diagnostic(exc)
                     failure_path = directory / recovery.FAILED if recovering else path.with_suffix(".failure.json")

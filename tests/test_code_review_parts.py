@@ -51,7 +51,7 @@ class TransportBoundaryTests(unittest.TestCase):
         response.__enter__.return_value.read.return_value = json.dumps({
             "candidates": [{"content": {"parts": [{"text": json.dumps({"evidence_hash": cr.digest(request)})}]}}]
         }).encode()
-        with patch("urllib.request.urlopen", return_value=response) as send:
+        with patch("ithz_mcp.ccg.transport.post", return_value=response) as send:
             GeminiBackend("synthetic", "synthetic").run("test", parts.review_prompt(request), parts.result_schema(), cr.digest(request), Path("."))
         self.assertLessEqual(len(send.call_args.args[0].data), parts.request_bytes(request))
 
@@ -59,13 +59,13 @@ class TransportBoundaryTests(unittest.TestCase):
         backend = GeminiBackend("synthetic", "synthetic")
         for error, retryable in [(urllib.error.URLError(socket.gaierror("dns")), True),
                                  (urllib.error.URLError(ConnectionRefusedError()), True), (TimeoutError(), False)]:
-            with patch("urllib.request.urlopen", side_effect=error):
+            with patch("ithz_mcp.ccg.transport.post", side_effect=error):
                 with self.assertRaises(BackendError) as caught:
                     backend.run("test", "x", {}, "hash", Path("."))
                 self.assertEqual(isinstance(caught.exception, PreResponseTransportError), retryable)
         response = MagicMock()
         response.__enter__.return_value.read.side_effect = urllib.error.URLError(socket.gaierror("after-response"))
-        with patch("urllib.request.urlopen", return_value=response):
+        with patch("ithz_mcp.ccg.transport.post", return_value=response):
             with self.assertRaises(BackendError) as caught:
                 backend.run("test", "x", {}, "hash", Path("."))
             self.assertNotIsInstance(caught.exception, PreResponseTransportError)
@@ -250,7 +250,7 @@ class MultipartReviewTests(unittest.TestCase):
             self.write_policy(); self.commit()
             response = MagicMock()
             response.__enter__.return_value.read.return_value = body
-            with patch("urllib.request.urlopen", return_value=response) as request:
+            with patch("ithz_mcp.ccg.transport.post", return_value=response) as request:
                 backend = GeminiBackend("synthetic-not-real", "synthetic-model")
                 self.assertFalse(self.run_review(backend)["ready_for_pr"])
                 self.assertIn("accepted_receipt_missing_or_attempt_interrupted", self.run_review(backend)["errors"])

@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from .. import control
+from ..boundaries import checked_path
+
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
@@ -105,13 +108,14 @@ def _constitution_markdown(constitution: dict[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+@control.protect("ccg")
 def initialize_project(project: Path, overwrite: bool = False) -> dict[str, Any]:
     root = project.resolve()
     root.mkdir(parents=True, exist_ok=True)
-    config_dir = root / ".ccg"
+    config_dir = checked_path(root / ".ccg", root)
     config_dir.mkdir(parents=True, exist_ok=True)
-    constitution_path = config_dir / "constitution.json"
-    markdown_path = config_dir / "CONSTITUTION.md"
+    constitution_path = checked_path(config_dir / "constitution.json", root)
+    markdown_path = checked_path(config_dir / "CONSTITUTION.md", root)
     if constitution_path.exists() and not overwrite:
         constitution = json.loads(constitution_path.read_text(encoding="utf-8"))
         created = False
@@ -123,8 +127,8 @@ def initialize_project(project: Path, overwrite: bool = False) -> dict[str, Any]
     ledger = EvidenceLedger(root)
     ledger.initialize()
     for local_dir in (ledger.root, root / ".ccg-sandbox"):
-        local_dir.mkdir(parents=True, exist_ok=True)
-        ignore = local_dir / ".gitignore"
+        checked_path(local_dir, root).mkdir(parents=True, exist_ok=True)
+        ignore = checked_path(local_dir / ".gitignore", root)
         if not ignore.exists():
             ignore.write_text("*\n!.gitignore\n", encoding="utf-8")
     return {
@@ -137,7 +141,7 @@ def initialize_project(project: Path, overwrite: bool = False) -> dict[str, Any]
 
 
 def load_constitution(project: Path, *, read_only: bool = False) -> dict[str, Any]:
-    path = project.resolve() / ".ccg" / "constitution.json"
+    path = checked_path(project.resolve() / ".ccg" / "constitution.json", project.resolve())
     if not path.exists():
         if read_only:
             return default_constitution()
@@ -803,8 +807,12 @@ class CourtRunner:
     ) -> RoleResult:
         chamber = self.ledger.root / "chambers" / case_id / role
         prompt, template_hash = _role_prompt(role, evidence, payload, schema, self.constitution)
-        result = backend.run(
-            role,
+        from .transport import invoke
+        checked_path(chamber, self.project)
+        if self.read_only:
+            raise control.Denied("court_read_only")
+        result = invoke(
+            self.project, backend, role,
             prompt,
             schema,
             evidence["evidence_hash"],
@@ -956,6 +964,7 @@ class CourtRunner:
             }
         return None
 
+    @control.court_action
     def run_final_case(
         self,
         task: str,
@@ -1048,6 +1057,7 @@ class CourtRunner:
     def pause_canary(self) -> dict[str, Any]:
         return pause_canary(self.project)
 
+    @control.court_action
     def run_canary_case(
         self,
         task: str,
@@ -1204,6 +1214,7 @@ class CourtRunner:
             "ledger_verification": verification,
         }
 
+    @control.court_action
     def run_case(
         self,
         task: str,
@@ -1523,6 +1534,7 @@ class CourtRunner:
             "ledger_verification": verification,
         }
 
+    @control.court_action
     def execute_demo(self, case_id: str, token: str) -> dict[str, Any]:
         case = self.ledger.read_case(case_id, include_events=False)
         final = case.get("final") or {}

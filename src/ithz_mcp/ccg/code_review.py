@@ -1,6 +1,9 @@
 """MCP37.1 independent, exact-Git-diff review. Advisory; never creates a PR."""
 from __future__ import annotations
 
+from .. import control
+from ..boundaries import checked_path
+
 import hashlib
 import json
 import os
@@ -188,13 +191,14 @@ def prepare(project: Path, base_ref: str, head_ref: str = "HEAD", context_paths:
     return {"schema": VERSION, "evidence_hash": digest(packet), "base_sha": packet["base_sha"], "head_sha": packet["head_sha"], "files": [f["path"] for f in packet["files"]], "packet_bytes": len(json.dumps(packet).encode()), "max_packet_bytes": packet["max_packet_bytes"], "model_runs": 0}
 
 
+@control.protect("ccg")
 def run_review(project: Path, base_ref: str, head_ref: str = "HEAD", context_paths: list[str] | None = None, *, backend: Any = None) -> dict[str, Any]:
     packet = snapshot(project, base_ref, head_ref, context_paths)
     if "max_part_bytes" in packet:
         from .code_review_parts import run_parts
         return run_parts(project, packet, lambda: snapshot(project, base_ref, head_ref, context_paths), backend=backend)
     evidence_hash = digest(packet)
-    directory = project / ".ithz-ccg" / "code-reviews"
+    directory = checked_path(project.resolve() / ".ithz-ccg" / "code-reviews", project.resolve())
     directory.mkdir(parents=True, exist_ok=True)
     # Same packet is not re-rolled for a more favourable answer.
     path = directory / (evidence_hash + ".json")
@@ -231,7 +235,10 @@ def run_review(project: Path, base_ref: str, head_ref: str = "HEAD", context_pat
                   "Do not recommend sending old credentials to an external model. "
                   "Return only the requested schema; evidence_hash=" + evidence_hash + "\nSEALED PACKET:\n" + json.dumps(packet))
         try:
-            role = backend.run("code_reviewer", prompt, output_schema(), evidence_hash, directory)
+            from .transport import invoke
+            role = invoke(project, backend, "code_reviewer", prompt, output_schema(), evidence_hash, directory)
+        except control.Denied:
+            raise
         except Exception as exc:
             # No response was accepted, so a transport retry is allowed. Never echo
             # exception messages, which may contain provider headers or payloads.

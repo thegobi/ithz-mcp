@@ -5,10 +5,13 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
+
+from . import control
 from pathlib import Path
 from typing import Any
 
-from .hashing import stable_json_hash
+from .hashing import stable_json_hash, sha256_file
 from .instruction_memory import record_durable_instructions
 from .native_archive_store import archive_append_events, build_native_archive, native_archive_context_pack, project_archive_path, scan_project_for_archive
 from .prompt_memory import redact_text
@@ -558,6 +561,8 @@ def _parse_codex_output(text: str) -> dict[str, Any]:
 
 
 def _run_codex_intake(project: Path, prompt: str, work_dir: Path, timeout_seconds: int | None = None) -> dict[str, Any]:
+    if control.frozen() or not control.configured():
+        return {"available": False, "reason": "signed_host_authority_required"}
     codex = codex_cli_path()
     if not codex:
         return {"available": False, "reason": "codex_cli_not_found"}
@@ -590,53 +595,39 @@ def _run_codex_intake(project: Path, prompt: str, work_dir: Path, timeout_second
         "-",
     ]
     try:
-        result = subprocess.run(
-            command,
-            input=prompt,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            capture_output=True,
-            check=False,
-            timeout=timeout_seconds,
-        )
-    except subprocess.TimeoutExpired:
-        return {"available": True, "passed": False, "reason": "codex_cli_timeout", "timeout_seconds": timeout_seconds}
-    output_text = output_path.read_text(encoding="utf-8", errors="replace") if output_path.exists() else ""
-    if result.returncode != 0:
-        return {
-            "available": True,
-            "passed": False,
-            "reason": "codex_cli_failed",
-            "returncode": result.returncode,
-            "stderr_tail": result.stderr[-1200:],
-            "stdout_tail": result.stdout[-1200:],
-        }
+        subject = {"prompt": stable_json_hash({"prompt": prompt}), "schema": sha256_file(schema_path),
+                   "executable": sha256_file(Path(codex).resolve()), "mode": "read-only-ephemeral",
+                   "timeout": timeout_seconds}
+        if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 1800:
+            raise ValueError("intake_timeout_out_of_range")
+        with control.admit(project, "intake", subject=subject):
+            proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, env=control.child_environment())
+        try:
+            proc.communicate(prompt.encode("utf-8"), timeout=timeout_seconds)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+            return {"available": True, "passed": False, "reason": "codex_cli_timeout", "timeout_seconds": timeout_seconds}
+    except control.Denied:
+        return {"available": False, "passed": False, "reason": "intake_permission_denied"}
+    if proc.returncode != 0:
+        return {"available": True, "passed": False, "reason": "codex_cli_failed", "returncode": proc.returncode}
     try:
-        parsed = _parse_codex_output(output_text)
-    except Exception as exc:
-        return {
-            "available": True,
-            "passed": False,
-            "reason": "codex_cli_output_parse_failed",
-            "error": str(exc),
-            "output_tail": output_text[-1200:],
-        }
+        from .publication import regular_file
+        if regular_file(output_path).st_size > 1_048_576:
+            raise ValueError("intake_response_limit")
+        parsed = _parse_codex_output(output_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError, RecursionError):
+        return {"available": True, "passed": False, "reason": "codex_cli_output_parse_failed"}
     return {
         "available": True,
         "passed": True,
-        "returncode": result.returncode,
+        "returncode": proc.returncode,
         "analysis": parsed,
         "prompt_hash": stable_json_hash({"prompt": prompt}),
         "output_hash": stable_json_hash(parsed),
     }
-
-
-def _cleanup_intake_work_dir(work_dir: Path) -> None:
-    keep = os.environ.get("ITHZ_MCP_KEEP_INTAKE_ARTIFACTS", "").strip().lower() in {"1", "true", "yes", "on"}
-    if keep:
-        return
-    shutil.rmtree(work_dir, ignore_errors=True)
 
 
 def _deterministic_analysis(project: Path, summary: dict[str, Any], excerpts: list[dict[str, Any]]) -> dict[str, Any]:
@@ -760,6 +751,7 @@ def _analysis_to_memory(
     }
 
 
+@control.protect("archive")
 def first_project_agent_intake(
     project: Path,
     owner: str = "",
@@ -780,13 +772,12 @@ def first_project_agent_intake(
     repo_dossier = _build_repo_dossier(project, scan, summary)
     context_pack = native_archive_context_pack(project, DEFAULT_QUERY, MAX_CONTEXT_BYTES, native_exe, "current")
     prompt = _intake_prompt(project, owner, profile, context_pack["text"], summary, excerpts, repo_dossier)
-    work_dir = project / ".ithz-install" / "tmp" / "agent_intake"
     codex_result = {"available": bool(codex_cli_path()), "passed": False, "reason": "not_requested"}
     analysis_source = "agent_intake_deterministic"
     fallback_reason = ""
     if mode in {"auto", "codex-cli"}:
-        codex_result = _run_codex_intake(project, prompt, work_dir)
-        _cleanup_intake_work_dir(work_dir)
+        with tempfile.TemporaryDirectory(prefix="ithz-intake-") as work_dir:
+            codex_result = _run_codex_intake(project, prompt, Path(work_dir))
         if codex_result.get("passed"):
             analysis = codex_result["analysis"]
             analysis_source = "agent_intake_codex_cli"

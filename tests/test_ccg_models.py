@@ -33,7 +33,7 @@ class CCGModelBackendTests(unittest.TestCase):
 
         backend = GrokBackend("xai-" + "A" * 40, reasoning_effort="low")
         with tempfile.TemporaryDirectory() as directory, patch(
-            "ithz_mcp.ccg.models.urllib.request.urlopen", side_effect=open_request
+            "ithz_mcp.ccg.transport.post", side_effect=open_request
         ):
             result = backend.run("opponent_cross", "stable-prefix\ncase", {}, "a" * 64, Path(directory), "b" * 64)
         payload = json.loads(captured["request"].data.decode("utf-8"))
@@ -58,7 +58,7 @@ class CCGModelBackendTests(unittest.TestCase):
         schema = {"type": "object", "properties": {"evidence_hash": {"type": "string"}}}
         backend = GeminiBackend("AIza" + "B" * 35, model="gemini-3.7-flash", thinking_level="low")
         with tempfile.TemporaryDirectory() as directory, patch(
-            "ithz_mcp.ccg.models.urllib.request.urlopen", side_effect=open_request
+            "ithz_mcp.ccg.transport.post", side_effect=open_request
         ):
             result = backend.run("opponent_cross", "stable-prefix\ncase", schema, "c" * 64, Path(directory), "d" * 64)
         request = captured["request"]

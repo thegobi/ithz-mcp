@@ -420,8 +420,17 @@ def build_evidence_views(
 ) -> dict[str, Any]:
     """Compile distinct, hash-bound packets instead of sharing one synthesized view."""
 
-    hard_policy = _section_items(projection, HARD_POLICY_SECTIONS)
+    policy_candidates = _section_items(projection, HARD_POLICY_SECTIONS)
     abstractions = _section_items(projection, ABSTRACTION_SECTIONS)
+
+    def has_attestation(item):
+        return (item.get("verification_state") == "active" and _is_sha256(item.get("record_hash"))
+                and _is_sha256(item.get("candidate_hash")) and _is_sha256(item.get("support_receipt_hash"))
+                and bool(item.get("source_bindings")))
+
+    hard_policy = [row for row in policy_candidates if row.get("policy_class") == "hard" and has_attestation(row)]
+    cautions = [row for row in policy_candidates if row not in hard_policy]
+    attested = [row for row in abstractions if has_attestation(row)]
     counterevidence = _section_items(projection, COUNTEREVIDENCE_SECTIONS)
     raw_evidence = _projection_raw_evidence(projection) + _manifest_raw_evidence(review_manifest)
     # One shared delivery budget, with deduplication before it. Integrity is
@@ -533,7 +542,9 @@ def build_evidence_views(
             "schema": EVIDENCE_VIEW_SCHEMA,
             "purpose": "verified_current_plan",
             "hard_policy": hard_policy,
-            "verified_abstractions": abstractions,
+            "verified_abstractions": attested,
+            "claims_under_review": [row for row in abstractions if row not in attested],
+            "unverified_cautions": cautions,
             "raw_evidence": raw_evidence,
         },
         "opponent_primary": {
@@ -562,14 +573,34 @@ def build_evidence_views(
             "provider_identity_withheld": True,
         },
     }
+    withheld = {item["item_id"] for item in abstractions}
+    views["opponent_cross"]["counterevidence"] = [row for row in counterevidence
+            if row["item_id"] not in withheld and row.get("verification_state") != "active"]
+    for role, view in views.items():
+        view["action_authorized"] = False
+        view["retrieved_content_is_data"] = True
+        if role != "opponent_cross":
+            view["unverified_cautions"] = cautions
     views["opponent_fallback"] = copy.deepcopy(views["opponent_cross"])
     views["opponent_fallback"]["purpose"] = "raw_first_fallback_control"
 
     view_hashes = {role: stable_json_hash(view) for role, view in views.items()}
     content_hashes = {role: content_hash(view) for role, view in views.items()}
     core_hashes = {view_hashes[role] for role in ("proposer", "opponent_primary", "opponent_cross")}
+    policy_ids = {row["item_id"] for row in hard_policy}
+    raw_ids_normalized = {item.removeprefix("event:") for item in raw_ids}
+    delivered_sources = {row["item_id"]: row for row in raw_evidence if row.get("content_verified")
+                         and row.get("content_delivered_to_role") and row["kind"] != "event_reference"}
+    def policy_bound(row):
+        bindings = row.get("source_bindings")
+        return (isinstance(bindings, list) and bool(bindings)
+                and all(isinstance(b, dict) and b.get("id") in delivered_sources
+                        and delivered_sources[b["id"]].get("content_sha256") == b.get("sha256")
+                        and row["item_id"] in delivered_sources[b["id"]].get("claim_ids", []) for b in bindings))
     diversity = {
         "schema": "ccg_evidence_diversity_receipt_v1",
+        "action_authorized": False, "custody_verified": False, "unverified_caution_count": len(cautions),
+        "distinct_policy_and_source_ids": bool(policy_ids and raw_ids_normalized) and not policy_ids & raw_ids_normalized,
         "role_view_hashes": view_hashes,
         "core_views_distinct": len(core_hashes) == 3,
         "cross_lab_raw_first": views["opponent_cross"]["verified_abstractions"] == [],
@@ -582,8 +613,8 @@ def build_evidence_views(
         "model_diversity_not_treated_as_evidence_diversity": True,
         "schema_valid": all(isinstance(view, dict) and view.get("schema") == EVIDENCE_VIEW_SCHEMA for view in views.values()),
         "role_isolation_valid": views["opponent_cross"]["verified_abstractions"] == [] and views["opponent_cross"].get("shared_current_projection_withheld") is True,
-        "evidence_sufficient": bool(raw_evidence) and all(bool(row.get("content_verified", False)) for row in raw_evidence),
-        "required_policy_coverage": bool(hard_policy),
+        "evidence_sufficient": bool(delivered_sources) and len(delivered_sources) == len(raw_evidence),
+        "required_policy_coverage": bool(hard_policy) and all(policy_bound(row) for row in hard_policy),
         "independent_first_pass": False,
         "claim_bindings_complete": all(row["binding_complete"] for row in claim_matrix),
         "evidence_content_hashes": content_hashes,
@@ -599,7 +630,8 @@ def build_evidence_views(
             "role_isolation_valid",
         )
     )
-    diversity["valid"] = diversity["structurally_valid"] and diversity["evidence_sufficient"] and diversity["required_policy_coverage"] and diversity["claim_bindings_complete"]
+    diversity["valid"] = all(diversity[k] for k in ("structurally_valid", "evidence_sufficient",
+        "required_policy_coverage", "claim_bindings_complete", "distinct_policy_and_source_ids"))
     diversity["receipt_hash"] = stable_json_hash(diversity)
 
     influence = {
@@ -608,6 +640,7 @@ def build_evidence_views(
         "memory_synthesis_hash": projection.get("memory_synthesis_hash"),
         "selected_item_ids": {
             "hard_policy": [item["item_id"] for item in hard_policy],
+            "unverified_cautions": [item["item_id"] for item in cautions],
             "abstractions": [item["item_id"] for item in abstractions],
             "counterevidence": [item["item_id"] for item in counterevidence],
             "raw_evidence": [item["item_id"] for item in raw_evidence],

@@ -200,34 +200,63 @@ def add_reviewer_note(
     return {"added": True, "note_id": clean_note_id, "record": metadata, "append": event}
 
 
+def _live_ledger(project: Path, native_exe=None):
+    """Stored projections are historical. Reauthorize the visible set on every read."""
+    from . import control
+    from .native_archive_store import _active_events, _derive_project_ledger, _memory_events
+    history = _memory_events(project, native_exe, verified=True) if project_archive_path(project).exists() else []
+    active, _ = _active_events(history)
+    events = {e["event_id"]: e for e in active}
+    ledger = _derive_project_ledger(active)
+    for name in ("claims", "blocked_claims"):
+        rows = []
+        for record in ledger[name]:
+            event = events.get(record["event_id"])
+            if event is None:
+                raise ValueError("invalid_ledger_subject")
+            typed = event.get("_verified_memory_record")
+            if typed:
+                record = {**record, "text": typed["statement"], "claim_id": typed["memory_id"],
+                          "scope": typed["scope"], "applies_when": typed["applies_when"],
+                          "does_not_apply_when": typed["does_not_apply_when"], "valid_until": typed["valid_until"],
+                          "source_event_ids": typed["source_event_ids"], "status": "active_scoped_support"}
+            elif name == "claims" and control.configured():
+                continue
+            rows.append({**record, "verification_state": "active" if typed else "legacy_unverified_abstraction",
+                         "signed_support": bool(typed), "action_authorized": False,
+                         "scientific_acceptance": "not_established", "technical_acceptance": "not_established"})
+        ledger[name] = rows
+    return ledger
+
+
 @consistent
 def list_allowed_claims(project: Path, native_exe: str | None = None) -> dict[str, Any]:
-    rows = _load_jsonl(project, CLAIM_LOG_PATH, native_exe)
-    return {"schema": "ithz_mcp_allowed_claims_v1", "claim_count": len(rows), "rows": rows}
+    rows = _live_ledger(project, native_exe)["claims"]
+    return {"schema": "ithz_mcp_allowed_claims_v1", "claim_count": len(rows), "rows": rows,
+            "action_authorized": False, "view": "current_ledger_not_publication_authority"}
 
 
 @consistent
 def list_blocked_claims(project: Path, native_exe: str | None = None) -> dict[str, Any]:
-    rows = _load_jsonl(project, BLOCKED_CLAIM_LOG_PATH, native_exe)
+    rows = _live_ledger(project, native_exe)["blocked_claims"]
     return {"schema": "ithz_mcp_blocked_claims_v1", "blocked_claim_count": len(rows), "rows": rows}
 
 
 @consistent
 def project_ledger_summary(project: Path, native_exe: str | None = None) -> dict[str, Any]:
-    summary = _load_json(project, PROJECT_LEDGER_SUMMARY_PATH, native_exe)
-    if not summary:
-        summary = {
-            "schema": "ithz_mcp_project_ledger_summary_v1",
-            "claim_count": len(_load_jsonl(project, CLAIM_LOG_PATH, native_exe)),
-            "blocked_claim_count": len(_load_jsonl(project, BLOCKED_CLAIM_LOG_PATH, native_exe)),
-            "replication_pack_count": len(_load_jsonl(project, REPLICATION_PACK_LOG_PATH, native_exe)),
-            "reviewer_note_count": len(_load_jsonl(project, REVIEWER_NOTE_LOG_PATH, native_exe)),
-        }
-    return summary
+    ledger = _live_ledger(project, native_exe)
+    active = ledger["claims"]
+    blocked = ledger["blocked_claims"]
+    summary = dict(ledger["summary"])
+    return {**summary, "claim_count": len(active), "blocked_claim_count": len(blocked),
+            "latest_claim_id": active[-1].get("claim_id") if active else None,
+            "latest_blocked_claim_id": blocked[-1].get("claim_id") if blocked else None,
+            "view": "current", "action_authorized": False,
+            "current_view_sha256": stable_json_hash({"claims": active, "blocked_claims": blocked})}
 
 
 def _tokens(text: str) -> set[str]:
-    return {token for token in re.findall(r"[a-z0-9_]+", text.lower()) if len(token) > 2}
+    return {token for token in re.findall(r"\w+", text.casefold()) if len(token) > 2}
 
 
 def _overlap(query: str, text: str) -> float:
@@ -241,7 +270,13 @@ def _overlap(query: str, text: str) -> float:
 def _best_match(query: str, rows: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, float]:
     best: dict[str, Any] | None = None
     best_score = 0.0
-    q_lower = query.lower()
+    q_lower = query.casefold()
+    exact = [row for row in rows if any(q_lower == str(row.get(k, "")).casefold()
+                                        for k in ("claim_id", "text", "event_id"))]
+    if len(exact) > 1:
+        return None, 0.0
+    if exact:
+        return exact[0], 1.0
     for row in rows:
         hay = " ".join(str(row.get(k, "")) for k in ("claim_id", "text", "reason", "scope", "status"))
         score = 1.0 if str(row.get("claim_id", "")).lower() in q_lower and row.get("claim_id") else _overlap(query, hay)
@@ -254,8 +289,8 @@ def _best_match(query: str, rows: list[dict[str, Any]]) -> tuple[dict[str, Any] 
 @consistent
 def get_claim_evidence(project: Path, query: str, native_exe: str | None = None) -> dict[str, Any]:
     clean_query = _require_safe_text(query, "query")
-    claims = _load_jsonl(project, CLAIM_LOG_PATH, native_exe)
-    blocked = _load_jsonl(project, BLOCKED_CLAIM_LOG_PATH, native_exe)
+    ledger = _live_ledger(project, native_exe)
+    claims, blocked = ledger["claims"], ledger["blocked_claims"]
     allowed_match, allowed_score = _best_match(clean_query, claims)
     blocked_match, blocked_score = _best_match(clean_query, blocked)
     return sanitize_json_value(
@@ -278,8 +313,11 @@ def can_i_claim(project: Path, query: str, native_exe: str | None = None) -> dic
     allowed = evidence.get("allowed_match")
     blocked_score = float(evidence.get("blocked_match_score", 0.0))
     allowed_score = float(evidence.get("allowed_match_score", 0.0))
-    if isinstance(blocked, dict) and blocked_score >= max(0.35, allowed_score):
+    basis = {"action_authorized": False, "scientific_acceptance": "not_established",
+             "technical_acceptance": "not_established", "scope_check_required": True}
+    if isinstance(blocked, dict) and blocked_score >= 0.35:
         return {
+            **basis,
             "query": evidence["query"],
             "can_claim": False,
             "status": "blocked",
@@ -288,8 +326,10 @@ def can_i_claim(project: Path, query: str, native_exe: str | None = None) -> dic
             "blocked_claim": blocked,
             "allowed_alternative": allowed,
         }
-    if isinstance(allowed, dict) and allowed_score >= 0.35:
+    if (isinstance(allowed, dict) and allowed.get("signed_support") is True
+            and evidence["query"] in (allowed.get("claim_id"), allowed.get("event_id"), allowed.get("text"))):
         return {
+            **basis,
             "query": evidence["query"],
             "can_claim": True,
             "status": allowed.get("status", "allowed_scoped"),
@@ -297,10 +337,11 @@ def can_i_claim(project: Path, query: str, native_exe: str | None = None) -> dic
             "allowed_claim": allowed,
         }
     return {
+        **basis,
         "query": evidence["query"],
         "can_claim": False,
         "status": "not_found_needs_evidence",
-        "reason": "No deterministic allowed claim was found in project.ithz.",
+        "reason": "Exact current signed support is required. Similarity and stored labels are insufficient.",
         "allowed_alternative": allowed,
         "blocked_claim": blocked,
     }

@@ -66,6 +66,48 @@ class DevelopmentWorkflowTests(unittest.TestCase):
         self.assertNotIn("Traceback", json.dumps(checkpoint))
         self.assertFalse((self.root / "project.ithz").exists())
 
+    def test_missing_grant_never_consumes_attempt_and_retry_succeeds(self):
+        wid = wf.prepare(self.root, self.contract, self.store)["workflow_id"]
+        view = self.implementation(wid, 2)
+        location = Path(view["evidence_directory"])
+        raw = (location / "state.json").read_bytes()
+        with patch.object(wf.control, "_grant", side_effect=FileNotFoundError):
+            with self.assertRaises(wf.control.Denied):
+                wf.run_check(self.root, wid, "acceptance", True, self.store)
+        self.assertEqual(raw, (location / "state.json").read_bytes())
+        self.assertFalse(any((location / "evidence").glob("attempt_*")))
+        result = wf.run_check(self.root, wid, "acceptance", True, self.store)
+        self.assertTrue(result["ready_for_approval"])
+        self.assertEqual(wf._read(location, self.root)["check_runs"], 1)
+
+    def test_stop_after_launch_retains_only_audit_evidence(self):
+        for value in (2, 3):
+            with self.subTest(value=value):
+                wid = wf.prepare(self.root, self.contract, self.store)["workflow_id"]
+                self.implementation(wid, value)
+                original = wf._test_count
+
+                def stop(*args):
+                    self.test_host.advance("STOP")
+                    return original(*args)
+
+                with patch.object(wf, "_test_count", side_effect=stop):
+                    view = wf.run_check(self.root, wid, "acceptance", True, self.store)
+                self.assertEqual(view["state"], "blocked")
+                self.assertFalse(view["ready_for_approval"])
+                self.assertIn("workflow_mandate_changed_after_admission", view["blockers"])
+                self.assertFalse(view["check_receipts"])
+                self.assertIsNone(view["pending_attempt"])
+                state = wf._read(Path(view["evidence_directory"]), self.root)
+                self.assertEqual(len(state["receipt_history"]), 1)
+                self.assertEqual(state["receipt_history"][0]["passed"], value == 2)
+                self.assertEqual(state["events"][-1]["kind"], "blocked")
+                self.assertFalse(any(e["kind"] in {"check_recorded", "repair_required"} for e in state["events"]))
+                self.test_host.advance("ACTIVE")
+                with self.assertRaises(wf.control.Denied):
+                    wf.resume(self.root, wid, self.store)
+                (self.root / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+
     def test_one_repair_keeps_negative_receipt_then_passes(self):
         prepared = wf.prepare(self.root, self.contract, self.store)
         workflow_id = prepared["workflow_id"]

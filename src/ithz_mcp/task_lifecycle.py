@@ -135,19 +135,34 @@ def transition(project, **request):
         elif step == "approve":
             if host.actor.casefold() in {owner.casefold(), creator.casefold()}:
                 raise control.Denied("task_self_approval")
-            if req["evidence_sha256"] != previous["evidence_sha256"]:
+            if req["evidence_sha256"] != previous["result_sha256"]:
                 raise control.Denied("task_result_mismatch")
-        elif host.actor != owner and not (step in ("cancel", "escalate") and host.actor == creator):
+        elif host.actor != owner and not (host.actor == creator and (
+                step in ("cancel", "escalate") or (step in ("stop_checkpoint", "stop_ack", "resume")
+                and (previous.get("suspended_from") or current) in ("created", "delivered")))):
             raise control.Denied("task_owner_required")
         if step in {"stop_checkpoint", "stop_ack"} and not stopped:
             raise control.Denied("stop_epoch_required")
+        state = NORMAL[step][1]
+        suspended_from = (current if step == "stop_checkpoint" else
+                          previous["suspended_from"] if step == "stop_ack" else None)
         if step == "resume":
-            if host.epoch["epoch"] <= previous["epoch"] or any(r["state"] == "completed" for r in rows):
+            if host.epoch["epoch"] <= previous["epoch"]:
                 raise control.Denied("fresh_mandate_required")
-        elif previous and step not in ("stop_checkpoint", "cancel") and previous["epoch_head"] != host.head:
+            prior = previous.get("suspended_from") or current
+            if prior in ("created", "delivered", "completed"):
+                state = prior
+            elif prior not in ("acknowledged", "reserved", "processing", "blocked", "escalated"):
+                raise control.Denied("unknown_suspended_phase")
+            if state == "acknowledged" and not any(r["action"] == "ack" for r in rows):
+                state = "delivered"
+        elif previous and step not in ("stop_checkpoint", "stop_ack", "cancel") and previous["epoch_head"] != host.head:
             raise control.Denied("task_stale_mandate")
+        result = (req.get("evidence_sha256") if step == "complete" else
+                  previous.get("result_sha256") if previous else None)
         body = {"schema": VERSION, "task_id": task, "revision": len(rows)+1, "scope": scope, "owner": owner,
-                "actor": host.actor, "action": step, "state": NORMAL[step][1],
+                "actor": host.actor, "action": step, "state": state,
+                "suspended_from": suspended_from, "result_sha256": result,
                 "epoch": host.epoch["epoch"], "epoch_head": host.head, "mandate_id": host.epoch["mandate_id"],
                 "operation_hash": op, "request_sha256": fingerprint, "recorded_at": control.utc_now().isoformat(),
                 "evidence_sha256": req.get("evidence_sha256"), "acceptance": req.get("acceptance"),

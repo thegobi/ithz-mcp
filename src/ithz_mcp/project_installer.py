@@ -348,6 +348,9 @@ def install_project(
     agent_intake: str = "auto",
 ) -> dict[str, Any]:
     project = project.resolve()
+    if apply:
+        from . import control
+        control.capture(project, "archive")
     author = detect_history_author(project, owner)
     owner_name = owner or author["author"]
     git = detect_git(project)

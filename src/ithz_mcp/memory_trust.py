@@ -240,6 +240,7 @@ def _verify_candidate_support(record: dict[str, Any], source_contents: dict[str,
             run = evidence.get("metadata", {}).get("test_run", {}) if isinstance(evidence, dict) else {}
             bound_fields = ("run_id", "revision", "suite", "output_sha256")
             valid = (all(isinstance(claim.get(k), str) and claim[k] and claim[k] == run.get(k) for k in bound_fields)
+                     and bool(policies.SHA.fullmatch(claim["output_sha256"]))
                      and type(run.get("exit_code")) is int and run["exit_code"] == 0
                      and type(run.get("failed")) is int and run["failed"] == 0
                      and type(run.get("passed")) is int and run["passed"] > 0

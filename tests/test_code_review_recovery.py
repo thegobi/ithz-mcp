@@ -177,7 +177,7 @@ class RecoveryTests(unittest.TestCase):
         error = urllib.error.HTTPError("https://example.invalid/SECRET", 400, "SECRET", {"SECRET": "token"},
                 io.BytesIO(json.dumps({"error": {"status": "INVALID_ARGUMENT", "message": "SECRET PROMPT TOKEN"}}).encode()))
         backend = GeminiBackend("SECRET", "synthetic")
-        with patch("urllib.request.urlopen", side_effect=error):
+        with patch("ithz_mcp.ccg.transport.post", side_effect=error):
             result = self.run_backend(backend)
         self.assertEqual(result["diagnostic"], {"category": "http_error", "http_status": 400, "provider_status": "INVALID_ARGUMENT"})
         self.assertNotIn("SECRET", json.dumps(result))
@@ -201,7 +201,7 @@ class DiagnosticTests(unittest.TestCase):
             diagnostic = safe_backend_diagnostic(BackendError("SECRET", diagnostic={"category": malformed, "provider_status": malformed, "http_status": True}))
             self.assertEqual(diagnostic, {"category": "backend_error"})
             body = io.BytesIO(json.dumps({"error": {"status": malformed, "message": "SECRET"}}).encode())
-            with patch("urllib.request.urlopen", side_effect=urllib.error.HTTPError("u", 500, "SECRET", {}, body)):
+            with patch("ithz_mcp.ccg.transport.post", side_effect=urllib.error.HTTPError("u", 500, "SECRET", {}, body)):
                 with self.assertRaises(BackendError) as caught:
                     GeminiBackend("SECRET", "synthetic").run("test", "SECRET", {}, "hash", Path("."))
             self.assertEqual(safe_backend_diagnostic(caught.exception), {"category": "http_error", "http_status": 500})

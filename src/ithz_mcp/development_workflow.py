@@ -19,7 +19,7 @@ import subprocess
 import tempfile
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator
 
@@ -322,7 +322,7 @@ def _read(location: Path, project: Path) -> dict[str, Any]:
         raise ValueError("workflow_state_missing_or_corrupt") from exc
 
 
-def _write(location: Path, state: dict[str, Any], kind: str, detail: Any = None) -> None:
+def _write(location: Path, state: dict[str, Any], kind: str, detail: Any = None, *, admission=None) -> None:
     events = state["events"]
     event = {"sequence": len(events), "previous_hash": events[-1]["event_hash"] if events else "0" * 64,
              "kind": kind, "at": time.time(), "state": state["state"], "detail": detail}
@@ -339,11 +339,20 @@ def _write(location: Path, state: dict[str, Any], kind: str, detail: Any = None)
             os.fsync(handle.fileno())
         # A concurrent STOP can still accept cancellation or outcome evidence,
         # but must not admit a start or a stale resume.
-        if kind in {"cancelled", "blocked", "check_completed", "check_failed"}:
+        if kind in {"cancelled", "blocked"}:
+            os.replace(name, location / "state.json")
+        elif admission is not None and kind == "check_started":
+            admission.authorize("local_check", "project", state["authority_head"])
             os.replace(name, location / "state.json")
         else:
-            with control.admit(Path(state["project"]), "workflow", expected=state.get("authority_head", "standalone")):
-                os.replace(name, location / "state.json")
+            try:
+                with control.admit(Path(state["project"]), "workflow", expected=state.get("authority_head", "standalone")):
+                    os.replace(name, location / "state.json")
+            except control.Denied:
+                # The attempted state was never committed. Do not retain it in
+                # a subsequent evidence-only transition.
+                events.pop()
+                raise
     finally:
         Path(name).unlink(missing_ok=True)
 
@@ -585,31 +594,42 @@ def run_check(project: Path, workflow_id: str, check_id: str, execution_authoriz
         subject = check_subject(state, check_id)
         if not control.configured():
             raise control.Denied("signed_host_authority_required")
-        attempt_id = "attempt_" + uuid.uuid4().hex
-        state["pending_attempt"] = {"id": attempt_id, "kind": "local_check", "check_id": check_id, "snapshot_hash": current["snapshot_hash"]}
-        state["check_runs"] += 1
-        _write(location, state, "check_started", state["pending_attempt"])
-        evidence = location / "evidence" / attempt_id
-        evidence.mkdir(parents=True)
-        started = time.time()
-        timeout = min(check["timeout_seconds"], max(0.01, state["created_at"] + state["contract"]["limits"]["max_seconds"] - started))
-        exit_code = -1
-        errors = []
-        # TemporaryFile is deleted on close, including exceptional exits. It is
-        # not an enduring named raw log in the workflow evidence directory.
-        with tempfile.TemporaryFile(mode="w+b", dir=evidence) as handle:
-            try:
-                with control.admit(project, "local_check", expected=state.get("authority_head", "standalone"), subject=subject):
+        # Do not consume a workflow attempt or create evidence until the host
+        # has durably admitted this exact action. Keep its guard through Popen.
+        exit_code, errors = -1, []
+        with ExitStack() as stack:
+            with control.admit(project, "local_check", expected=state.get("authority_head", "standalone"),
+                               subject=subject) as admission:
+                attempt_id = "attempt_" + uuid.uuid4().hex
+                state["pending_attempt"] = {"id": attempt_id, "kind": "local_check", "check_id": check_id,
+                                            "snapshot_hash": current["snapshot_hash"]}
+                state["check_runs"] += 1
+                _write(location, state, "check_started", state["pending_attempt"], admission=admission)
+                evidence = location / "evidence" / attempt_id
+                evidence.mkdir(parents=True)
+                handle = stack.enter_context(tempfile.TemporaryFile(mode="w+b", dir=evidence))
+                started = time.time()
+                timeout = min(check["timeout_seconds"],
+                              max(0.01, state["created_at"] + state["contract"]["limits"]["max_seconds"] - started))
+                process = None
+                try:
+                    admission.authorize("local_check", "project", state["authority_head"])
                     process = subprocess.Popen([executable, *check["argv"][1:]], cwd=project, stdout=handle,
                                                stderr=subprocess.STDOUT, shell=False, env=control.child_environment())
+                except control.Denied:
+                    errors.append("workflow_mandate_changed_before_execution")
+                except OSError:
+                    errors.append("workflow_check_launch_failed")
+            try:
                 deadline = time.monotonic() + timeout
-                while process.poll() is None:
+                while process is not None and process.poll() is None:
                     if os.fstat(handle.fileno()).st_size > MAX_LOG_BYTES or time.monotonic() >= deadline:
                         errors.append("workflow_check_output_limit_exceeded" if os.fstat(handle.fileno()).st_size > MAX_LOG_BYTES else "workflow_check_timeout")
                         process.kill()
                         break
                     time.sleep(0.02)
-                exit_code = process.wait(timeout=5)
+                if process is not None:
+                    exit_code = process.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 errors.append("workflow_check_termination_unverified")
             except OSError:
@@ -652,13 +672,19 @@ def run_check(project: Path, workflow_id: str, check_id: str, execution_authoriz
         state["receipt_history"].append(receipt)
         state["check_receipts"][check_id] = receipt
         state["pending_attempt"] = None
-        if errors:
-            fingerprint = digest({"check_id": check_id, "errors": sorted(set(errors)), "exit_code": exit_code, "tests_run": tests})
-            return _failed(location, state, fingerprint, sorted(set(errors)))
-        state["blockers"] = []
-        if len(state["check_receipts"]) == len(checks):
-            state["state"] = "reviewing" if state["contract"]["review"]["required"] else "ready_for_approval"
-        _write(location, state, "check_recorded", {"check_id": check_id, "receipt_hash": receipt["receipt_hash"]})
+        try:
+            if errors:
+                fingerprint = digest({"check_id": check_id, "errors": sorted(set(errors)), "exit_code": exit_code, "tests_run": tests})
+                return _failed(location, state, fingerprint, sorted(set(errors)))
+            state["blockers"] = []
+            if len(state["check_receipts"]) == len(checks):
+                state["state"] = "reviewing" if state["contract"]["review"]["required"] else "ready_for_approval"
+            _write(location, state, "check_recorded", {"check_id": check_id, "receipt_hash": receipt["receipt_hash"]})
+        except control.Denied:
+            # A STOP or loss of the verifier after launch cannot erase the
+            # attempt or promote readiness. Keep its immutable history only.
+            state["check_receipts"].pop(check_id, None)
+            return _block(location, state, ["workflow_mandate_changed_after_admission", *errors])
         return _view(state, location)
 
 

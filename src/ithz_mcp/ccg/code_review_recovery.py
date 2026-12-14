@@ -1,6 +1,8 @@
 """Explicit, one-use operator recovery. Never changes accepted model verdicts."""
 from __future__ import annotations
 
+from .. import control
+
 import json
 import re
 from pathlib import Path
@@ -133,6 +135,7 @@ def chain(directory: Path, packet: dict[str, Any], planned: dict[str, Any]) -> d
     return value
 
 
+@control.protect("ccg")
 def authorize_recovery(project: Path, packet: dict[str, Any], snapshot: Callable[[], dict[str, Any]], *,
                        expected_manifest_hash: str, request_hash: str, authorization_id: str, reason: str) -> dict[str, Any]:
     """Operator-only entry point; does not call a model or consume authorization."""

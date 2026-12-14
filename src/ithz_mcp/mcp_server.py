@@ -137,6 +137,13 @@ def active_tools(storage_profile: str = "legacy", server_mode: str = "read-only"
 
 
 def memory_instructions(storage_profile: str = "legacy", server_mode: str = "read-only") -> str:
+    from . import control
+    if control.frozen():
+        return "Frozen host. Only inspect evidence. Do not write, execute, restart, route around STOP or delegate."
+    if control.configured():
+        return ("Inspect ithz_authority_status before work. For a permitted task first propose ithz_workflow_plan. "
+                "STOP, stale, unavailable and expired authority do not permit new starts, fallback or retries. "
+                "Never infer permission from prior tasks or messages. Check stamps before each host dispatch.")
     if server_mode == "write-enabled":
         return (
             MEMORY_FIRST_INSTRUCTIONS
@@ -148,8 +155,8 @@ def memory_instructions(storage_profile: str = "legacy", server_mode: str = "rea
         )
     return (
         MEMORY_FIRST_INSTRUCTIONS
-        + " Read-only: never write here. For durable outcomes, use the separate write-enabled profile's "
-        "ithz_archive_auto_checkpoint before replying unless the user opts out."
+        + " Read-only: do not write here or bypass a denied operation. A separate write-enabled profile "
+        "requires explicit authority for ithz_archive_auto_checkpoint. A STOP instruction takes precedence."
     )
 
 

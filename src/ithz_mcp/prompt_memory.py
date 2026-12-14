@@ -81,6 +81,8 @@ def _write_text(path: Path, text: str) -> None:
 
 
 def record_prompt_response(project: Path, prompt_file: Path, response_file: Path, task: str, mode: str = DEFAULT_PROMPT_MEMORY_MODE) -> dict[str, Any]:
+    from . import control
+    control.capture(project, "archive")
     from .publication import writer
     task.encode("utf-8", "strict")
     if mode not in PROMPT_MEMORY_MODES:
@@ -90,7 +92,7 @@ def record_prompt_response(project: Path, prompt_file: Path, response_file: Path
     prompt_text = prompt_file.read_text(encoding="utf-8")
     response_text = response_file.read_text(encoding="utf-8")
     store = prompt_store(project)
-    with writer(store / "conversations", timeout=30):
+    with writer(store / "conversations", timeout=30), control.admit(project, "archive"):
         return _record_locked(store, prompt_text, response_text, task, mode)
 
 

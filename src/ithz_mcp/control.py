@@ -191,6 +191,8 @@ class Session:
     epoch: dict
     head: str
     db: sqlite3.Connection | None = None
+    project: Path | None = None
+    anchored: bool = False
 
     @property
     def actor(self):
@@ -203,6 +205,13 @@ class Session:
     def authorize(self, action, scope, expected=None):
         if frozen():
             raise Denied("host_frozen")
+        if self.project is None or _redact(profile, self.project) != self.profile:
+            raise Denied("authority_profile_changed")
+        # A cooperating publisher shares the admission lock. Also reject
+        # changes visible between capture and the last use of a session.
+        _, current, _ = _redact(read_epoch, self.profile)
+        if current != self.head:
+            raise Denied("stale_mandate")
         if expected is not None and expected != self.head:
             raise Denied("stale_mandate")
         if action in DRAIN:
@@ -308,7 +317,7 @@ def _begin(stack, project, readonly=False):
     last = _check_anchor(db, doc, chain)
     if not readonly and row["epoch"] != last:
         db.execute("UPDATE anchor SET epoch=?,head=? WHERE id=1", (row["epoch"], head))
-    return Session(doc, row, head, db)
+    return Session(doc, row, head, db, Path(project), not readonly or last == row["epoch"])
 
 
 def _redact(fn, *args):
@@ -329,13 +338,13 @@ def locked(project, *, readonly=False):
 
 def status(project):
     result = {"schema": "ithz.authority-status.v1", "protected": configured(), "frozen": frozen(),
-              "global_stop_enforced": False, "custody_verified": False, "action_authorized": False}
+              "anchored": False, "global_stop_enforced": False, "custody_verified": False, "action_authorized": False}
     if not configured():
         return {**result, "state": "FROZEN" if frozen() else "UNCONFIGURED"}
     try:
         with locked(project, readonly=True) as session:
             state = session.epoch["state"]
-            return {**result, "epoch": session.epoch["epoch"], "head": session.head,
+            return {**result, "epoch": session.epoch["epoch"], "head": session.head, "anchored": session.anchored,
                     "state": ("FROZEN" if frozen() else "EXPIRED" if state == "ACTIVE" and not session.active else state),
                     "expires_at": session.epoch["expires_at"]}
     except Denied:
@@ -404,4 +413,17 @@ def child_environment():
     env = {k: v for k, v in os.environ.items() if k.upper() in allow}
     env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", ITHZ_FROZEN="1", GIT_TERMINAL_PROMPT="0")
     return env
+
+
+
+def court_action(fn):
+    import functools
+
+    @functools.wraps(fn)
+    def protected(self, *args, **kwargs):
+        if self.read_only:
+            raise Denied("court_read_only")
+        with bound(self.project, "ccg"):
+            return fn(self, *args, **kwargs)
+    return protected
 
